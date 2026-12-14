@@ -1,0 +1,198 @@
+{
+  "format": "lumina-project",
+  "version": 1,
+  "app_version": "0.1.0",
+  "composition": {
+    "width": 1280,
+    "height": 720
+  },
+  "media": [
+    {
+      "uid": "30b84f3ae812",
+      "path": "C:\\Users\\felix\\Documents\\ClaudeProject\\Mixer\\testmedia\\clip.mkv",
+      "name": "clip"
+    },
+    {
+      "uid": "94aee16fbca6",
+      "path": "C:\\Users\\felix\\Documents\\ClaudeProject\\Mixer\\testmedia\\pattern.jpg",
+      "name": "pattern"
+    },
+    {
+      "uid": "f198aa004baa",
+      "path": "C:\\Users\\felix\\Documents\\ClaudeProject\\Mixer\\testmedia\\animated.gif",
+      "name": "animated"
+    }
+  ],
+  "layers": [
+    {
+      "name": "Base",
+      "media_id": "30b84f3ae812",
+      "opacity": 0.8,
+      "volume": 1.0,
+      "blend_mode": "Screen",
+      "fit_mode": "fit",
+      "visible": true,
+      "muted": false,
+      "loop": true,
+      "playing": true,
+      "uid": "2dbe09eef9e4",
+      "effects": [
+        {
+          "uid": "e8fae26f6803",
+          "effect": "hue",
+          "enabled": true,
+          "values": {
+            "shift": 45.0
+          }
+        },
+        {
+          "uid": "e7088cb563a4",
+          "effect": "invert",
+          "enabled": true,
+          "values": {
+            "amount": 1.0
+          }
+        }
+      ]
+    },
+    {
+      "name": "Surface content",
+      "media_id": "94aee16fbca6",
+      "opacity": 1.0,
+      "volume": 1.0,
+      "blend_mode": "Normal",
+      "fit_mode": "fit",
+      "visible": false,
+      "muted": false,
+      "loop": true,
+      "playing": true,
+      "uid": "e052bd38a065",
+      "effects": []
+    },
+    {
+      "name": "Empty",
+      "media_id": null,
+      "opacity": 1.0,
+      "volume": 1.0,
+      "blend_mode": "Normal",
+      "fit_mode": "fit",
+      "visible": true,
+      "muted": false,
+      "loop": true,
+      "playing": true,
+      "uid": "741e832d244d",
+      "effects": []
+    }
+  ],
+  "current_layer": "2dbe09eef9e4",
+  "mapping": {
+    "enabled": true,
+    "test_pattern": false,
+    "canvas_size": [
+      1920,
+      1080
+    ],
+    "surfaces": [
+      {
+        "uid": "95d5a59c4d60",
+        "name": "Wall",
+        "kind": "rect",
+        "points": [
+          [
+            0.1,
+            0.1
+          ],
+          [
+            0.6,
+            0.1
+          ],
+          [
+            0.6,
+            0.7
+          ],
+          [
+            0.1,
+            0.7
+          ]
+        ],
+        "warp": [
+          [
+            0.1,
+            0.1
+          ],
+          [
+            0.6,
+            0.1
+          ],
+          [
+            0.6,
+            0.7
+          ],
+          [
+            0.1,
+            0.7
+          ]
+        ],
+        "warp_linked": true,
+        "source": "e052bd38a065",
+        "fit_mode": "stretch",
+        "opacity": 1.0,
+        "blend_mode": "Normal",
+        "enabled": true
+      },
+      {
+        "uid": "9c5405f6bd0c",
+        "name": "Comp",
+        "kind": "rect",
+        "points": [
+          [
+            0.6,
+            0.1
+          ],
+          [
+            0.9,
+            0.1
+          ],
+          [
+            0.9,
+            0.9
+          ],
+          [
+            0.6,
+            0.9
+          ]
+        ],
+        "warp": [
+          [
+            0.6,
+            0.1
+          ],
+          [
+            0.9,
+            0.1
+          ],
+          [
+            0.9,
+            0.9
+          ],
+          [
+            0.6,
+            0.9
+          ]
+        ],
+        "warp_linked": true,
+        "source": "composition",
+        "fit_mode": "stretch",
+        "opacity": 1.0,
+        "blend_mode": "Normal",
+        "enabled": true
+      }
+    ]
+  },
+  "output": {
+    "screen_name": "",
+    "fullscreen": true,
+    "active": false
+  },
+  "presets": {}
+}

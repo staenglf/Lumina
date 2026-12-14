@@ -1,0 +1,10 @@
+# Runtime dependencies (Python 3.12 recommended)
+PySide6-Essentials==6.12.1   # Qt widgets, OpenGL, QtMultimedia (audio in/out, cameras)
+av==19.1.0                   # FFmpeg bindings; the wheel bundles the FFmpeg DLLs
+numpy==2.5.5
+PyOpenGL==4.0.0
+PyOpenGL-accelerate==4.0.0   # C speedups for PyOpenGL (optional but recommended)
+python-rtmidi==1.5.8         # MIDI input (Windows MM / CoreMIDI / ALSA)
+python-osc==1.10.3           # OSC input/output (UDP)
+# NDI: no Python package needed. Lumina loads the NDI 6 runtime DLL via ctypes
+# (install "NDI Tools"/"NDI Runtime", see docs/EXTENSIONS.md).

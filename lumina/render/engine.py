@@ -1,0 +1,1143 @@
+"""RenderEngine: GPU pipeline for clips, layers, composition, mapping output and frame taps.
+
+Pipeline per tick (all on the GPU, one shared OpenGL context):
+
+    for each clip that is live (active / transition / crossfader / preview):
+        upload new frame planes (shared per live input)  ->  convert (YUV/NV12 -> RGB)
+        ->  effect chain (ping-pong; feedback & history state per clip)
+    for each layer:  layer canvas (composition sized, transparent)
+        = clip A [+ clip B] with transform, clip opacity and transition / crossfader mix
+    composition = blend(layer canvases bottom->top, layer opacity, blend mode)
+    output      = mapping surfaces (stencil-masked polygons, per-pixel homography)
+                  or the composition fitted to the output when mapping is off
+    taps        = asynchronous PBO readbacks for recording / NDI
+
+Parameter values come from the models, passed through the ModulationEngine
+(BPM, audio, MIDI, OSC). Views (preview, composition, mapping editor, projector
+window) live in their own contexts that share textures with the engine
+context, so they only draw the finished textures.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import logging
+import os
+import random
+import time
+
+import numpy as np
+from PySide6.QtCore import QObject, QTimer, Qt, Signal
+from PySide6.QtGui import QOffscreenSurface, QOpenGLContext
+
+from lumina.clips.transform import TRANSFORM_SPECS, inverse_uv_matrix
+from lumina.core.enums import blend_index, fit_scale
+from lumina.core.params import FILE, FloatParam
+from lumina.effects.base import EffectDefinition
+from lumina.mapping.geometry import quad_pixel_size
+from lumina.mapping.surface import COMPOSITION
+from lumina.playback.frames import BGRA, BGRX, NV12, RGBX, YUV420, FrameData
+from lumina.playback.manager import PlaybackManager
+from lumina.render import shaders
+from lumina.render.gl import GL, Framebuffer, PingPong, Program, ShaderError, Texture, ensure_pingpong
+from lumina.render.resources import get_loader
+from lumina.session import Session
+
+log = logging.getLogger(__name__)
+
+MAX_LAYER_DIM = 2048
+SURFACE_COLORS = [(0.13, 0.72, 0.81), (0.95, 0.55, 0.15), (0.55, 0.85, 0.3), (0.85, 0.3, 0.6),
+                  (0.95, 0.85, 0.2), (0.45, 0.45, 0.95), (0.9, 0.3, 0.3), (0.3, 0.9, 0.75)]
+_OPACITY = FloatParam("opacity", "Opacity", 1.0)
+_XFADE = FloatParam("crossfader", "Crossfader", 0.0)
+_TRANSITION_MODE = {"Crossfade": 0, "Fade to Black": 1, "Fade to White": 1, "Dissolve": 2}
+_IDENTITY = np.eye(3)
+
+
+def _blit(src: Framebuffer, dst: Framebuffer) -> None:
+    GL.glBindFramebuffer(GL.GL_READ_FRAMEBUFFER, src.id)
+    GL.glBindFramebuffer(GL.GL_DRAW_FRAMEBUFFER, dst.id)
+    GL.glBlitFramebuffer(0, 0, src.width, src.height, 0, 0, dst.width, dst.height,
+                         GL.GL_COLOR_BUFFER_BIT, GL.GL_LINEAR if (src.width, src.height) != (dst.width, dst.height)
+                         else GL.GL_NEAREST)
+
+
+# memmove that keeps the GIL: ctypes.memmove (CFUNCTYPE) releases the GIL and must re-acquire it
+# afterwards, which waits up to sys.getswitchinterval() (5 ms) while decoder threads run Python code.
+# Copying ~17 MB of frame planes into mapped PBOs takes < 1 ms, so holding the GIL is far cheaper.
+_memmove_gil = ctypes.PYFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t)(
+    ctypes._memmove_addr)
+
+
+def _copy_jobs(jobs: list) -> None:
+    """Run memmove jobs [(dst, src, nbytes)] without releasing the GIL."""
+    for dst, src, n in jobs:
+        _memmove_gil(dst, src, n)
+
+
+class _Planes:
+    """Uploaded frame planes. Shared by all clips of one live input (camera, NDI).
+
+    Uploads go through a pixel buffer object: the planes are copied into a
+    freshly invalidated PBO and glTexSubImage2D reads from it asynchronously.
+    A direct glTexSubImage2D from client memory stalls the render thread
+    (~0.85 ms per 1080p plane on an Intel iGPU, 18 ms/frame with 8 videos).
+    """
+
+    USE_PBO = os.environ.get("LUMINA_NO_PBO", "") in ("", "0")    # LUMINA_NO_PBO=1: direct uploads
+    PBO_RING = 3          # a buffer is rewritten 3 uploads later; the GPU is at most ~2 frames behind
+
+    def __init__(self):
+        self.textures: list[Texture] = []
+        self.fmt: str | None = None
+        self.size = (0, 0)
+        self.serial = -1
+        self.meta: FrameData | None = None
+        self.used = 0.0
+        self._pbos: list[int] = []
+        self._pbo_size = 0
+        self._pbo_index = 0
+        self._pending = None
+
+    def _ensure_pbos(self, size: int) -> None:
+        if self._pbos and self._pbo_size >= size:
+            return
+        if self._pbos:
+            GL.glDeleteBuffers(len(self._pbos), self._pbos)
+        self._pbos = [int(b) for b in np.atleast_1d(GL.glGenBuffers(self.PBO_RING))]
+        for b in self._pbos:
+            GL.glBindBuffer(GL.GL_PIXEL_UNPACK_BUFFER, b)
+            GL.glBufferData(GL.GL_PIXEL_UNPACK_BUFFER, size, None, GL.GL_STREAM_DRAW)
+        GL.glBindBuffer(GL.GL_PIXEL_UNPACK_BUFFER, 0)
+        self._pbo_size = size
+
+    def upload(self, frame: FrameData) -> None:
+        if frame.serial == self.serial:
+            return
+        self._staged_upload(frame)
+
+    def _prepare_textures(self, frame: FrameData) -> None:
+        if self.fmt != frame.fmt or self.size != (frame.width, frame.height):
+            self.delete()
+            w, h = frame.width, frame.height
+            cw, ch = (w + 1) // 2, (h + 1) // 2
+            if frame.fmt == YUV420:
+                self.textures = [Texture(w, h, GL.GL_R8, GL.GL_RED), Texture(cw, ch, GL.GL_R8, GL.GL_RED),
+                                 Texture(cw, ch, GL.GL_R8, GL.GL_RED)]
+            elif frame.fmt == NV12:
+                self.textures = [Texture(w, h, GL.GL_R8, GL.GL_RED), Texture(cw, ch, GL.GL_RG8, GL.GL_RG)]
+            elif frame.fmt in (BGRA, BGRX):
+                self.textures = [Texture(w, h, GL.GL_RGBA8, GL.GL_BGRA)]
+            else:
+                self.textures = [Texture(w, h)]
+            self.fmt, self.size = frame.fmt, (w, h)
+
+    def begin_upload(self, frame: FrameData):
+        """Map a PBO for `frame` and return the copy jobs [(dst, src, nbytes)] (run them with _copy_jobs,
+        then call finish_upload). None if nothing to do or PBOs are unavailable."""
+        if frame.serial == self.serial or self._pending is not None or not self.USE_PBO:
+            return None
+        self._prepare_textures(frame)
+        planes = [np.ascontiguousarray(p) for p in frame.planes]
+        offsets, total = [], 0
+        for p in planes:
+            offsets.append(total)
+            total += (p.nbytes + 255) & ~255
+        try:
+            self._ensure_pbos(total)
+            pbo = self._pbos[self._pbo_index]
+            self._pbo_index = (self._pbo_index + 1) % len(self._pbos)
+            GL.glBindBuffer(GL.GL_PIXEL_UNPACK_BUFFER, pbo)
+            # Unsynchronized mapping of a ring buffer: no driver stall and no fresh allocation
+            # (orphaning with INVALIDATE costs page faults on every upload: ~2 GB/s vs ~6+ GB/s).
+            ptr = GL.glMapBufferRange(GL.GL_PIXEL_UNPACK_BUFFER, 0, total,
+                                      GL.GL_MAP_WRITE_BIT | GL.GL_MAP_UNSYNCHRONIZED_BIT)
+        except Exception:  # noqa: BLE001
+            log.debug("PBO map failed", exc_info=True)
+            ptr = None
+        finally:
+            GL.glBindBuffer(GL.GL_PIXEL_UNPACK_BUFFER, 0)
+        if not ptr:
+            return None
+        base = ptr if isinstance(ptr, int) else ctypes.cast(ptr, ctypes.c_void_p).value
+        self._pending = (frame, planes, offsets, pbo)
+        return [(base + off, p.ctypes.data, p.nbytes) for p, off in zip(planes, offsets)]
+
+    def finish_upload(self) -> None:
+        if self._pending is None:
+            return
+        frame, planes, offsets, pbo = self._pending
+        self._pending = None
+        GL.glBindBuffer(GL.GL_PIXEL_UNPACK_BUFFER, pbo)
+        try:
+            GL.glUnmapBuffer(GL.GL_PIXEL_UNPACK_BUFFER)
+            for tex, off, row in zip(self.textures, offsets, frame.row_lengths):
+                tex.upload_from_pbo(off, row if row != tex.width else 0)
+        finally:
+            GL.glBindBuffer(GL.GL_PIXEL_UNPACK_BUFFER, 0)
+        self.serial = frame.serial
+        self.meta = frame
+
+    def _staged_upload(self, frame: FrameData) -> None:
+        jobs = self.begin_upload(frame)
+        if jobs is None:
+            if frame.serial != self.serial and self._pending is None:      # no PBO: direct upload
+                self._prepare_textures(frame)
+                for tex, data, row in zip(self.textures, frame.planes, frame.row_lengths):
+                    tex.upload(np.ascontiguousarray(data), row if row != tex.width else 0)
+                self.serial = frame.serial
+                self.meta = frame
+            return
+        _copy_jobs(jobs)
+        self.finish_upload()
+
+    def delete(self) -> None:
+        if self._pending is not None:
+            self.finish_upload()
+        for t in self.textures:
+            t.delete()
+        self.textures = []
+        if self._pbos:
+            GL.glDeleteBuffers(len(self._pbos), self._pbos)
+            self._pbos, self._pbo_size = [], 0
+        self.serial = -1
+        self.fmt = None
+
+
+class _FxState:
+    """Per (clip, effect) GPU state for feedback / history effects."""
+
+    def __init__(self):
+        self.feedback: Framebuffer | None = None
+        self.ring: list[Framebuffer] = []
+        self.pos = -1
+        self.count = 0
+
+    def delete(self) -> None:
+        if self.feedback:
+            self.feedback.delete()
+            self.feedback = None
+        for fb in self.ring:
+            fb.delete()
+        self.ring = []
+        self.pos, self.count = -1, 0
+
+
+class _SourceGPU:
+    """GPU state for one clip (or the library preview): planes + processing framebuffers."""
+
+    def __init__(self):
+        self.own_planes = _Planes()
+        self.planes: _Planes = self.own_planes
+        self.pp: PingPong | None = None
+        self.result: Texture | None = None
+        self.fx: dict[str, _FxState] = {}
+        self.processed_serial = -2
+
+    @property
+    def meta(self) -> FrameData | None:
+        return self.planes.meta
+
+    @property
+    def src_size(self) -> tuple[int, int]:
+        return self.planes.size
+
+    def work_size(self) -> tuple[int, int]:
+        w, h = self.planes.size
+        k = min(1.0, MAX_LAYER_DIM / max(w, h, 1))
+        return max(1, int(w * k)), max(1, int(h * k))
+
+    def delete(self) -> None:
+        self.own_planes.delete()
+        self.planes = self.own_planes
+        if self.pp:
+            self.pp.delete()
+            self.pp = None
+        for st in self.fx.values():
+            st.delete()
+        self.fx.clear()
+        self.result = None
+
+
+class _TapGPU:
+    """Framebuffer + PBO ring for one FrameTap."""
+
+    RING = 3
+
+    def __init__(self):
+        self.fb: Framebuffer | None = None
+        self.pbos: list[int] = []
+        self.pending: list[tuple[int, object, float, int, int]] = []   # (pbo index, fence, t, w, h)
+        self.next = 0
+        self.size = (0, 0)
+        self.nv12 = False
+
+    def ensure(self, w: int, h: int, nv12: bool = False) -> None:
+        if self.size == (w, h) and self.fb is not None and self.nv12 == nv12:
+            return
+        self.delete()
+        self.nv12 = nv12
+        self.fb = Framebuffer(w, h * 3 // 2) if nv12 else Framebuffer(w, h)
+        nbytes = w * (h * 3 // 2) if nv12 else w * h * 4
+        self.pbos = [int(b) for b in np.atleast_1d(GL.glGenBuffers(self.RING))]
+        for b in self.pbos:
+            GL.glBindBuffer(GL.GL_PIXEL_PACK_BUFFER, b)
+            GL.glBufferData(GL.GL_PIXEL_PACK_BUFFER, nbytes, None, GL.GL_STREAM_READ)
+        GL.glBindBuffer(GL.GL_PIXEL_PACK_BUFFER, 0)
+        self.size = (w, h)
+
+    def delete(self) -> None:
+        for _, fence, *_ in self.pending:
+            GL.glDeleteSync(fence)
+        self.pending = []
+        if self.pbos:
+            GL.glDeleteBuffers(len(self.pbos), self.pbos)
+            self.pbos = []
+        if self.fb:
+            self.fb.delete()
+            self.fb = None
+        self.size = (0, 0)
+
+
+class RenderEngine(QObject):
+    frame_rendered = Signal()
+    error = Signal(str)
+
+    def __init__(self, session: Session, playback: PlaybackManager, parent=None):
+        super().__init__(parent)
+        self.session = session
+        self.playback = playback
+        self.modulation = None       # ModulationEngine (set by Services)
+        self._ctx: QOpenGLContext | None = None
+        self._surface: QOffscreenSurface | None = None
+        self._clips: dict[str, _SourceGPU] = {}        # clip uid -> gpu
+        self._shared: dict[str, _Planes] = {}          # live input share key -> planes
+        self._layer_fb: dict[str, Framebuffer] = {}    # layer uid -> canvas
+        self._layer_valid: set[str] = set()     # canvas rendered this frame (may be empty)
+        self._layer_drawn: set[str] = set()     # canvas has content
+        self._layer_blend: dict[str, str] = {}
+        self._layer_opacity: dict[str, float] = {}
+        self._preview = _SourceGPU()
+        self._comp: PingPong | None = None
+        self._out: PingPong | None = None
+        self._effect_programs: dict[str, Program | None] = {}
+        self._resources: dict[tuple[str, str], tuple] = {}
+        self._taps: list = []
+        self._tap_gpu: dict[str, _TapGPU] = {}
+        self._fence = None
+        self._t0 = time.perf_counter()
+        self._frame = 0
+        self._last_now = time.perf_counter()
+        self.fx_ctx: dict = {}
+        # Deadline-driven single-shot timer: keeps a steady frame rate regardless of render time.
+        self._timer = QTimer(self)
+        self._timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self._tick)
+        self._period = 1 / 60
+        self._next_deadline = 0.0
+        self._running = False
+        self.fps = 0.0
+        self.frame_ms = 0.0
+        self._fps_count = 0
+        self._fps_t = time.perf_counter()
+        self._ms_acc = 0.0
+        self.extra_layers: set[str] = set()   # layers to render although not composited
+
+    # --- lifecycle ---------------------------------------------------------
+    def initialize(self) -> bool:
+        self._ctx = QOpenGLContext(self)
+        share = QOpenGLContext.globalShareContext()
+        if share is not None:
+            self._ctx.setShareContext(share)
+        if not self._ctx.create():
+            self.error.emit("Could not create an OpenGL 3.3 context")
+            return False
+        self._surface = QOffscreenSurface()
+        self._surface.setFormat(self._ctx.format())
+        self._surface.create()
+        if not self._ctx.makeCurrent(self._surface):
+            self.error.emit("Could not activate OpenGL context")
+            return False
+        fmt = self._ctx.format()
+        log.info("OpenGL %d.%d %s | %s", fmt.majorVersion(), fmt.minorVersion(),
+                 GL.glGetString(GL.GL_RENDERER).decode(errors="replace"),
+                 GL.glGetString(GL.GL_VERSION).decode(errors="replace"))
+        self._vao = int(GL.glGenVertexArrays(1))
+        self._poly_vao = int(GL.glGenVertexArrays(1))
+        self._poly_vbo = int(GL.glGenBuffers(1))
+        GL.glBindVertexArray(self._poly_vao)
+        GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self._poly_vbo)
+        GL.glEnableVertexAttribArray(0)
+        GL.glVertexAttribPointer(0, 2, GL.GL_FLOAT, GL.GL_FALSE, 0, None)
+        GL.glBindVertexArray(0)
+        self._convert = Program(shaders.QUAD_VS, shaders.CONVERT_FS)
+        self._composite = Program(shaders.QUAD_VS, shaders.COMPOSITE_FS)
+        self._layer_prog = Program(shaders.QUAD_VS, shaders.LAYER_FS)
+        self._tap_prog = Program(shaders.QUAD_VS, shaders.TAP_FS)
+        self._tap_nv12_prog = Program(shaders.QUAD_VS, shaders.TAP_NV12_FS)
+        self._surface_prog = Program(shaders.SURFACE_VS, shaders.SURFACE_FS)
+        self._black = Texture(1, 1)
+        self._black.upload(np.array([0, 0, 0, 255], np.uint8))
+        self._ctx.doneCurrent()
+        self.start()
+        return True
+
+    def start(self) -> None:
+        self._running = True
+        self._next_deadline = time.perf_counter()
+        self._timer.start(0)
+
+    def stop(self) -> None:
+        self._running = False
+        self._timer.stop()
+
+    def _tick(self) -> None:
+        self.render()
+        if not self._running:
+            return
+        now = time.perf_counter()
+        self._next_deadline += self._period
+        if self._next_deadline < now - self._period:   # fell behind: don't try to catch up
+            self._next_deadline = now
+        self._timer.start(max(0, int((self._next_deadline - now) * 1000)))
+
+    def shutdown(self) -> None:
+        self.stop()
+        if self._ctx is None or not self._ctx.makeCurrent(self._surface):
+            return
+        for gpu in self._clips.values():
+            gpu.delete()
+        for planes in self._shared.values():
+            planes.delete()
+        for fb in self._layer_fb.values():
+            fb.delete()
+        for tg in self._tap_gpu.values():
+            tg.delete()
+        self._preview.delete()
+        for pp in (self._comp, self._out):
+            if pp:
+                pp.delete()
+        for prog in self._effect_programs.values():
+            if prog:
+                prog.delete()
+        for res in self._resources.values():
+            if res and res[0]:
+                res[0].delete()
+        self._ctx.doneCurrent()
+
+    def set_fps_limit(self, fps: float) -> None:
+        self._period = 1.0 / max(1.0, fps)
+
+    @property
+    def time(self) -> float:
+        return time.perf_counter() - self._t0
+
+    # --- taps (recording / NDI) ---------------------------------------------
+    def add_tap(self, tap) -> None:
+        if tap not in self._taps:
+            tap.next_due = 0.0
+            self._taps.append(tap)
+
+    def remove_tap(self, tap) -> None:
+        if tap in self._taps:
+            self._taps.remove(tap)
+        # GPU objects are released on the next render (needs the context)
+
+    # --- texture access for views -----------------------------------------
+    def composition_texture(self):
+        return (self._comp.front.texture.id, self._comp.width, self._comp.height) if self._comp else None
+
+    def output_texture(self):
+        return (self._out.front.texture.id, self._out.width, self._out.height) if self._out else None
+
+    def preview_texture(self):
+        p = self._preview
+        if p.result is None or self.playback.preview_source is None:
+            return None
+        w, h = p.work_size()
+        return p.result.id, w, h
+
+    def layer_texture(self, layer_id: str):
+        """The layer canvas (composition sized, transform applied)."""
+        fb = self._layer_fb.get(layer_id)
+        if fb is None or layer_id not in self._layer_valid:
+            return None
+        return fb.texture.id, fb.width, fb.height
+
+    def clip_texture(self, clip_uid: str):
+        """A clip after its effect chain (source size, no transform)."""
+        gpu = self._clips.get(clip_uid)
+        if gpu is None or gpu.result is None:
+            return None
+        w, h = gpu.work_size()
+        return gpu.result.id, w, h
+
+    def clip_source_size(self, clip_uid: str) -> tuple[int, int] | None:
+        gpu = self._clips.get(clip_uid)
+        return gpu.work_size() if gpu is not None and gpu.meta is not None else None
+
+    def wait_gpu(self) -> None:
+        """Called by views (in their own context) before sampling engine textures."""
+        if self._fence is not None:
+            try:
+                GL.glWaitSync(self._fence, 0, GL.GL_TIMEOUT_IGNORED)
+            except Exception:  # noqa: BLE001
+                pass
+
+    # --- shader programs ------------------------------------------------------
+    def _effect_program(self, defn: EffectDefinition) -> Program | None:
+        if defn.id not in self._effect_programs:
+            try:
+                self._effect_programs[defn.id] = Program(shaders.QUAD_VS, shaders.effect_fragment_source(defn))
+            except ShaderError as exc:
+                log.error("Effect '%s' failed to compile:\n%s", defn.id, exc)
+                self.error.emit(f"Effect '{defn.name}' failed to compile")
+                self._effect_programs[defn.id] = None
+        return self._effect_programs[defn.id]
+
+    def compile_effect(self, defn: EffectDefinition) -> bool:
+        """Compile an effect immediately (used by tests and plugin validation)."""
+        if self._ctx is None or not self._ctx.makeCurrent(self._surface):
+            return False
+        try:
+            return self._effect_program(defn) is not None
+        finally:
+            self._ctx.doneCurrent()
+
+    def _draw_quad(self) -> None:
+        GL.glBindVertexArray(self._vao)
+        GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4)
+
+    def _resource(self, loader_name: str, path: str):
+        """(Texture, info) for a FILE parameter, cached by path + mtime; None if unavailable."""
+        if not path:
+            return None
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            return None
+        key = (loader_name, path)
+        cached = self._resources.get(key)
+        if cached is not None and cached[2] == mtime:
+            return cached if cached[0] is not None else None
+        if cached is not None and cached[0] is not None:
+            cached[0].delete()
+        loader = get_loader(loader_name)
+        try:
+            img, info = loader(path)
+            tex = Texture(img.shape[1], img.shape[0])
+            tex.upload(np.ascontiguousarray(img))
+            self._resources[key] = (tex, info, mtime)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Cannot load %s: %s", path, exc)
+            self.error.emit(f"Cannot load {os.path.basename(path)}: {exc}")
+            self._resources[key] = (None, None, mtime)
+            return None
+        return self._resources[key]
+
+    # --- parameter values (with modulation) --------------------------------------
+    def _mod(self, address: str, base, spec):
+        mod = self.modulation
+        return mod.apply(address, base, spec) if mod is not None and mod.has(address) else base
+
+    def _effect_values(self, inst) -> dict:
+        mod = self.modulation
+        if mod is None or not mod.has_prefix(f"fx:{inst.uid}:"):
+            return inst.values
+        defn = inst.definition
+        return {spec.name: mod.apply(f"fx:{inst.uid}:{spec.name}", inst.values.get(spec.name, spec.default), spec)
+                for spec in defn.params}
+
+    def _transform_values(self, clip) -> dict:
+        values = clip.transform.values()
+        mod = self.modulation
+        if mod is not None and mod.has_prefix(f"clip:{clip.uid}:transform."):
+            for name, spec in TRANSFORM_SPECS.items():
+                values[name] = mod.apply(f"clip:{clip.uid}:transform.{name}", values[name], spec)
+        return values
+
+    # --- source processing -----------------------------------------------------
+    def _set_uniform(self, prog: Program, name: str, value) -> None:
+        if isinstance(value, (bool, int, np.integer)):
+            prog.set_int(name, int(value))
+        elif isinstance(value, (tuple, list)):
+            if len(value) == 2:
+                prog.set_vec2(name, *value)
+            elif len(value) == 3:
+                prog.set_vec3(name, *value)
+            elif len(value) == 4:
+                prog.set_vec4(name, *value)
+        else:
+            prog.set_float(name, float(value))
+
+    def _planes_for(self, gpu: _SourceGPU, share_key: str | None) -> "_Planes":
+        if share_key:
+            planes = self._shared.get(share_key)
+            if planes is None:
+                planes = self._shared[share_key] = _Planes()
+            gpu.planes = planes
+            planes.used = self._last_now
+        else:
+            gpu.planes = gpu.own_planes
+        return gpu.planes
+
+    def _process_source(self, gpu: _SourceGPU, frame: FrameData | None, effects, share_key: str | None = None) -> None:
+        self._planes_for(gpu, share_key)
+        if frame is not None:
+            gpu.planes.upload(frame)
+        if gpu.meta is None:
+            gpu.result = None
+            return
+        w, h = gpu.work_size()
+        if gpu.pp is None or not gpu.pp.matches(w, h):
+            for st in gpu.fx.values():
+                st.delete()
+            gpu.fx.clear()
+        gpu.pp = ensure_pingpong(gpu.pp, w, h)
+        pp = gpu.pp
+
+        # 1) colour conversion into the working framebuffer
+        pp.back.bind()
+        prog = self._convert
+        prog.use()
+        prog.set_int("u_flip", 0)
+        fmt = gpu.planes.fmt
+        if fmt in (YUV420, NV12):
+            coef, coef2 = shaders.YUV_COEFFS[(gpu.meta.bt709, gpu.meta.full_range)]
+            prog.set_int("u_mode", 1 if fmt == YUV420 else 2)
+            prog.set_vec4("u_coef", *coef)
+            prog.set_vec2("u_coef2", *coef2)
+        else:
+            prog.set_int("u_mode", 3 if fmt in (RGBX, BGRX) else 0)
+        for unit, tex in enumerate(gpu.planes.textures):
+            tex.bind(unit)
+            prog.set_int(f"u_tex{unit}", unit)
+        self._draw_quad()
+        pp.swap()
+
+        # 2) effect chain
+        ctx = self.fx_ctx
+        alive = set()
+        for inst in effects:
+            defn = inst.definition
+            if not inst.enabled or defn is None:
+                continue
+            eprog = self._effect_program(defn)
+            if eprog is None:
+                continue
+            values = self._effect_values(inst)
+            extra = defn.prepare(values, ctx) if defn.prepare else {}
+            state = None
+            if defn.feedback or defn.history:
+                alive.add(inst.uid)
+                state = gpu.fx.get(inst.uid)
+                if state is None:
+                    state = gpu.fx[inst.uid] = _FxState()
+            eprog.use()
+            eprog.set_int("u_flip", 0)
+            eprog.set_int("u_tex", 0)
+            eprog.set_vec2("u_resolution", w, h)
+            eprog.set_vec2("u_texel", 1.0 / w, 1.0 / h)
+            eprog.set_float("u_time", ctx.get("t", self.time))
+            eprog.set_float("u_beat", ctx.get("beat", 0.0))
+            eprog.set_float("u_bpm", ctx.get("bpm", 120.0))
+            audio = ctx.get("audio", {})
+            eprog.set_vec4("u_audio", audio.get("bass", 0.0), audio.get("mid", 0.0), audio.get("high", 0.0),
+                           audio.get("volume", 0.0))
+            eprog.set_float("u_rand", ctx.get("rand", 0.0))
+            unit = 8
+            for spec in defn.params:
+                value = values.get(spec.name, spec.default)
+                name = f"p_{spec.name}"
+                if spec.kind == "float":
+                    eprog.set_float(name, value)
+                elif spec.kind == "color":
+                    eprog.set_vec3(name, *value)
+                elif spec.kind == FILE:
+                    res = self._resource(spec.loader, value)
+                    eprog.set_int(f"{name}_ok", 1 if res else 0)
+                    (res[0] if res else self._black).bind(unit)
+                    eprog.set_int(name, unit)
+                    eprog.set_vec4(f"{name}_info", *(res[1] if res else (0.0, 0.0, 0.0, 0.0)))
+                    unit += 1
+                else:
+                    eprog.set_int(name, int(value))
+            hist = extra.pop("_hist", None) if extra else None
+            for k, v in (extra or {}).items():
+                self._set_uniform(eprog, k, v)
+            if state is not None and defn.history:
+                self._push_history(state, pp.front, defn.history)
+                for i, delay in enumerate((hist or [])[:defn.history_taps]):
+                    fb = self._history_frame(state, int(delay))
+                    fb.texture.bind(2 + i)
+                    eprog.set_int(f"u_hist{i}", 2 + i)
+            if state is not None and defn.feedback:
+                if state.feedback is None or (state.feedback.width, state.feedback.height) != (w, h):
+                    if state.feedback:
+                        state.feedback.delete()
+                    state.feedback = Framebuffer(w, h)
+                    _blit(pp.front, state.feedback)
+                state.feedback.texture.bind(1)
+                eprog.set_int("u_prev", 1)
+            for p in range(max(1, defn.passes)):
+                pp.back.bind()
+                eprog.set_int("u_pass", p)
+                pp.front.texture.bind(0)
+                self._draw_quad()
+                pp.swap()
+            if state is not None and defn.feedback:
+                _blit(pp.front, state.feedback)
+        for uid in [u for u in gpu.fx if u not in alive]:
+            gpu.fx.pop(uid).delete()
+        gpu.result = pp.front.texture
+
+    def _push_history(self, state: _FxState, src: Framebuffer, length: int) -> None:
+        if state.ring and (state.ring[0].width, state.ring[0].height) != (src.width, src.height):
+            for fb in state.ring:
+                fb.delete()
+            state.ring, state.pos, state.count = [], -1, 0
+        while len(state.ring) < length:
+            state.ring.append(Framebuffer(src.width, src.height))
+        state.pos = (state.pos + 1) % length
+        _blit(src, state.ring[state.pos])
+        state.count = min(state.count + 1, length)
+
+    def _history_frame(self, state: _FxState, delay: int) -> Framebuffer:
+        delay = max(0, min(delay, state.count - 1))
+        return state.ring[(state.pos - delay) % len(state.ring)]
+
+    # --- rendering -------------------------------------------------------------
+    def render(self) -> None:
+        if self._ctx is None or not self._ctx.makeCurrent(self._surface):
+            return
+        t_start = time.perf_counter()
+        try:
+            if getattr(self.playback, "_pending", False):
+                self.playback.sync()
+            now = time.perf_counter()
+            dt = now - self._last_now
+            self._last_now = now
+            self._frame += 1
+            mctx = self.modulation.update(now) if self.modulation is not None else {
+                "beat": self.session.clock.beat(now), "bpm": self.session.clock.bpm, "audio": {}}
+            self.fx_ctx = {"t": now - self._t0, "dt": dt, "beat": mctx["beat"], "bpm": mctx["bpm"],
+                           "audio": mctx.get("audio", {}), "frame": self._frame, "rand": random.random(),
+                           "strobe_limit_hz": self.session.strobe_limit_hz}
+            for layer in self.session.layers:
+                layer.update_transition(now)
+            GL.glDisable(GL.GL_BLEND)
+            GL.glDisable(GL.GL_DEPTH_TEST)
+            GL.glDisable(GL.GL_STENCIL_TEST)
+            GL.glDisable(GL.GL_SCISSOR_TEST)
+            plans = self._plan_layers(now)
+            self._render_clips(plans)
+            self._render_preview()
+            self._render_layer_canvases(plans)
+            self._render_composition()
+            self._render_output()
+            self._process_taps(now)
+            GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, 0)
+            GL.glBindVertexArray(0)
+            if self._fence is not None:
+                GL.glDeleteSync(self._fence)
+            self._fence = GL.glFenceSync(GL.GL_SYNC_GPU_COMMANDS_COMPLETE, 0)
+            GL.glFlush()
+        except Exception as exc:  # noqa: BLE001 - never let a GL error kill the timer loop
+            log.exception("Render error")
+            self.error.emit(f"Render error: {exc}")
+        finally:
+            self._ctx.doneCurrent()
+        self._update_stats(time.perf_counter() - t_start)
+        self.frame_rendered.emit()
+
+    def _update_stats(self, dt: float) -> None:
+        self._fps_count += 1
+        self._ms_acc += dt
+        now = time.perf_counter()
+        if now - self._fps_t >= 1.0:
+            self.fps = self._fps_count / (now - self._fps_t)
+            self.frame_ms = 1000 * self._ms_acc / self._fps_count
+            self._fps_count, self._ms_acc, self._fps_t = 0, 0.0, now
+
+    def _needed_layers(self) -> set[str]:
+        needed = set(self.extra_layers)
+        for layer in self.session.layers:
+            if layer.visible and layer.opacity > 0:
+                needed.add(layer.uid)
+        mapping = self.session.mapping
+        if mapping.enabled and not mapping.test_pattern:
+            needed.update(s.source for s in mapping.surfaces if s.enabled and s.source != COMPOSITION)
+        current = self.session.layers.current
+        if current is not None:
+            needed.add(current.uid)
+        for tap in self._taps:
+            if tap.source.startswith("layer:"):
+                needed.add(tap.source[6:])
+        return needed
+
+    def _plan_layers(self, now: float) -> dict:
+        """layer uid -> dict(a, b, wa, wb, mode, progress, color) describing the layer canvas."""
+        plans = {}
+        xf = self.session.crossfader
+        needed = self._needed_layers()
+        for layer in self.session.layers:
+            if layer.uid not in needed:
+                continue
+            if xf.enabled:
+                pos = self._mod("global:crossfader", xf.position, _XFADE)
+                wa, wb = xf.weights(pos)
+                plan = dict(a=layer.clip_at(xf.column_a), b=layer.clip_at(xf.column_b), wa=wa, wb=wb,
+                            mode=0, progress=pos, color=(0.0, 0.0, 0.0))
+            else:
+                p = layer.transition_progress(now)
+                if p is not None and p < 1.0:
+                    kind = layer.transition_kind
+                    plan = dict(a=layer.transition_from, b=layer.active_clip, wa=1.0 - p, wb=p,
+                                mode=_TRANSITION_MODE.get(kind, 0), progress=p,
+                                color=(1.0, 1.0, 1.0) if kind == "Fade to White" else (0.0, 0.0, 0.0))
+                    if plan["mode"] != 0:
+                        plan["wa"] = plan["wb"] = 1.0
+                else:
+                    plan = dict(a=layer.active_clip, b=None, wa=1.0, wb=0.0, mode=0, progress=1.0,
+                                color=(0.0, 0.0, 0.0))
+            plans[layer.uid] = (layer, plan)
+        return plans
+
+    def _render_clips(self, plans: dict) -> None:
+        needed: dict[str, object] = {}
+        for layer, plan in plans.values():
+            for key in ("a", "b"):
+                clip = plan[key]
+                if clip is not None:
+                    needed[clip.uid] = clip
+        preview_uid = self.playback.preview_clip_uid
+        if preview_uid:
+            found = self.session.layers.find_clip(preview_uid)
+            if found:
+                needed[preview_uid] = found[0].clips[found[1]]
+        sources = self.playback.sources()
+        for uid in [u for u in self._clips if u not in sources]:
+            self._clips.pop(uid).delete()
+        work, jobs, staged = [], [], []
+        for uid, src in sources.items():
+            frame = src.current_frame()   # always poll so decoders keep advancing
+            clip = needed.get(uid)
+            if clip is None:
+                continue
+            gpu = self._clips.get(uid)
+            if gpu is None:
+                gpu = self._clips[uid] = _SourceGPU()
+            share_key = getattr(src, "share_key", None)
+            planes = self._planes_for(gpu, share_key)
+            if frame is not None:
+                j = planes.begin_upload(frame)
+                if j:
+                    jobs.extend(j)
+                    staged.append(planes)
+            work.append((gpu, frame, clip, share_key))
+        _copy_jobs(jobs)                        # memcpy into all mapped PBOs, then queue the uploads
+        for planes in staged:
+            planes.finish_upload()
+        for gpu, frame, clip, share_key in work:
+            self._process_source(gpu, frame, clip.effects, share_key)
+        for key in [k for k, p in self._shared.items() if p.used < self._last_now]:
+            self._shared.pop(key).delete()
+
+    def _render_preview(self) -> None:
+        src = self.playback.preview_source
+        if src is None:
+            if self._preview.meta is not None:
+                self._preview.delete()
+            return
+        self._process_source(self._preview, src.current_frame(), ())
+
+    def _clip_input(self, clip, comp_size):
+        """(texture, inverse matrix, weight factor) of a clip for the layer shader, or None."""
+        if clip is None:
+            return None
+        gpu = self._clips.get(clip.uid)
+        if gpu is None or gpu.result is None:
+            return None
+        inv = inverse_uv_matrix(self._transform_values(clip), gpu.work_size(), comp_size, clip.fit_mode)
+        if inv is None:
+            return None
+        opacity = self._mod(f"clip:{clip.uid}:opacity", clip.opacity, _OPACITY)
+        return gpu.result, inv, opacity
+
+    def _render_layer_canvases(self, plans: dict) -> None:
+        cw, ch = self.session.composition_size
+        alive = {l.uid for l in self.session.layers}
+        for uid in [u for u in self._layer_fb if u not in alive]:
+            self._layer_fb.pop(uid).delete()
+        self._layer_valid.clear()
+        self._layer_drawn.clear()
+        prog = self._layer_prog
+        for uid, (layer, plan) in plans.items():
+            a = self._clip_input(plan["a"], (cw, ch))
+            b = self._clip_input(plan["b"], (cw, ch))
+            fb = self._layer_fb.get(uid)
+            if fb is None or (fb.width, fb.height) != (cw, ch):
+                if fb:
+                    fb.delete()
+                fb = self._layer_fb[uid] = Framebuffer(cw, ch)
+            fb.bind()
+            GL.glClearColor(0.0, 0.0, 0.0, 0.0)
+            GL.glClear(GL.GL_COLOR_BUFFER_BIT)
+            if a is None and b is None and plan["mode"] == 0:
+                self._layer_valid.add(uid)
+                continue
+            prog.use()
+            prog.set_int("u_flip", 0)
+            for unit, (inp, key) in enumerate(((a, "A"), (b, "B"))):
+                if inp is None:
+                    self._black.bind(unit)
+                    prog.set_int(f"u_has{key}", 0)
+                    prog.set_mat3(f"u_inv{key}", _IDENTITY)
+                else:
+                    inp[0].bind(unit)
+                    prog.set_int(f"u_has{key}", 1)
+                    prog.set_mat3(f"u_inv{key}", inp[1])
+                prog.set_int(f"u_tex{key}", unit)
+            prog.set_float("u_wA", plan["wa"] * (a[2] if a else 0.0))
+            prog.set_float("u_wB", plan["wb"] * (b[2] if b else 0.0))
+            prog.set_int("u_mode", plan["mode"])
+            prog.set_float("u_progress", plan["progress"])
+            prog.set_vec3("u_color", *plan["color"])
+            self._draw_quad()
+            self._layer_valid.add(uid)
+            self._layer_drawn.add(uid)
+            target = plan["b"] if plan["b"] is not None and plan["wb"] >= plan["wa"] else plan["a"]
+            self._layer_blend[uid] = target.blend_mode if target is not None and target.blend_mode else \
+                layer.blend_mode
+            self._layer_opacity[uid] = self._mod(f"layer:{uid}:opacity", layer.opacity, _OPACITY)
+
+    def _render_composition(self) -> None:
+        cw, ch = self.session.composition_size
+        self._comp = ensure_pingpong(self._comp, cw, ch)
+        comp = self._comp
+        comp.front.bind()
+        GL.glClearColor(0.0, 0.0, 0.0, 1.0)
+        GL.glClear(GL.GL_COLOR_BUFFER_BIT)
+        prog = self._composite
+        prog.use()
+        prog.set_int("u_flip", 0)
+        prog.set_int("u_base", 0)
+        prog.set_int("u_src", 1)
+        prog.set_vec2("u_scale", 1.0, 1.0)
+        for layer in self.session.layers.layers:
+            uid = layer.uid
+            if not layer.visible or uid not in self._layer_drawn:
+                continue
+            opacity = self._layer_opacity.get(uid, layer.opacity)
+            if opacity <= 0:
+                continue
+            comp.back.bind()
+            comp.front.texture.bind(0)
+            self._layer_fb[uid].texture.bind(1)
+            prog.set_float("u_opacity", opacity)
+            prog.set_int("u_mode", blend_index(self._layer_blend.get(uid, layer.blend_mode)))
+            self._draw_quad()
+            comp.swap()
+
+    def _surface_source(self, source: str):
+        if source == COMPOSITION:
+            return self._comp.front.texture, self._comp.width, self._comp.height
+        fb = self._layer_fb.get(source)
+        if fb is None or source not in self._layer_valid:
+            return None
+        return fb.texture, fb.width, fb.height
+
+    def _render_output(self) -> None:
+        mapping = self.session.mapping
+        ow, oh = mapping.canvas_size
+        self._out = ensure_pingpong(self._out, ow, oh, stencil=True)
+        out = self._out
+        out.front.bind()
+        GL.glClearColor(0.0, 0.0, 0.0, 1.0)
+        GL.glClear(GL.GL_COLOR_BUFFER_BIT)
+        if not mapping.enabled or not len(mapping):
+            # plain output: composition fitted into the output canvas
+            out.back.bind()
+            prog = self._composite
+            prog.use()
+            prog.set_int("u_flip", 0)
+            prog.set_int("u_base", 0)
+            prog.set_int("u_src", 1)
+            self._black.bind(0)
+            self._comp.front.texture.bind(1)
+            prog.set_vec2("u_scale", *fit_scale(self._comp.width, self._comp.height, ow, oh, "fit"))
+            prog.set_float("u_opacity", 1.0)
+            prog.set_int("u_mode", 0)
+            self._draw_quad()
+            out.swap()
+            return
+
+        prog = self._surface_prog
+        for index, surface in enumerate(mapping.surfaces):
+            if not surface.enabled or len(surface.points) < 3:
+                continue
+            inv = surface.inverse_warp()
+            if inv is None:
+                continue
+            src = None if mapping.test_pattern else self._surface_source(surface.source)
+            if src is None and not mapping.test_pattern:
+                continue
+            out.copy_front_to_back()
+            out.back.bind()
+            verts = np.ascontiguousarray(surface.points, dtype=np.float32)
+            GL.glBindVertexArray(self._poly_vao)
+            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self._poly_vbo)
+            GL.glBufferData(GL.GL_ARRAY_BUFFER, verts.nbytes, verts, GL.GL_STREAM_DRAW)
+            # pass 1: stencil mask via even-odd triangle fan (handles concave polygons)
+            GL.glEnable(GL.GL_STENCIL_TEST)
+            GL.glClearStencil(0)
+            GL.glClear(GL.GL_STENCIL_BUFFER_BIT)
+            GL.glColorMask(GL.GL_FALSE, GL.GL_FALSE, GL.GL_FALSE, GL.GL_FALSE)
+            GL.glStencilFunc(GL.GL_ALWAYS, 0, 0xFF)
+            GL.glStencilOp(GL.GL_KEEP, GL.GL_KEEP, GL.GL_INVERT)
+            prog.use()
+            GL.glDrawArrays(GL.GL_TRIANGLE_FAN, 0, len(verts))
+            # pass 2: draw content where the stencil is set
+            GL.glColorMask(GL.GL_TRUE, GL.GL_TRUE, GL.GL_TRUE, GL.GL_TRUE)
+            GL.glStencilFunc(GL.GL_NOTEQUAL, 0, 0xFF)
+            GL.glStencilOp(GL.GL_KEEP, GL.GL_KEEP, GL.GL_KEEP)
+            prog.set_int("u_base", 0)
+            prog.set_int("u_src", 1)
+            out.front.texture.bind(0)
+            prog.set_vec2("u_size", ow, oh)
+            prog.set_mat3("u_inv", inv)
+            prog.set_float("u_opacity", surface.opacity)
+            prog.set_int("u_mode", blend_index(surface.blend_mode))
+            if src is None:
+                self._black.bind(1)
+                prog.set_int("u_test", 1)
+                prog.set_vec3("u_color", *SURFACE_COLORS[index % len(SURFACE_COLORS)])
+                prog.set_vec2("u_scale", 1.0, 1.0)
+            else:
+                tex, tw, th = src
+                tex.bind(1)
+                prog.set_int("u_test", 0)
+                qw, qh = quad_pixel_size(surface.warp, (ow, oh))
+                prog.set_vec2("u_scale", *fit_scale(tw, th, qw, qh, surface.fit_mode))
+            GL.glDrawArrays(GL.GL_TRIANGLE_FAN, 0, len(verts))
+            GL.glDisable(GL.GL_STENCIL_TEST)
+            out.swap()
+
+    # --- taps -------------------------------------------------------------------
+    def _tap_source(self, source: str):
+        if source == "output":
+            return (self._out.front.texture, self._out.width, self._out.height) if self._out else None
+        if source == "composition":
+            return (self._comp.front.texture, self._comp.width, self._comp.height) if self._comp else None
+        if source.startswith("layer:"):
+            return self._surface_source(source[6:])
+        return None
+
+    def _process_taps(self, now: float) -> None:
+        live = {t.uid for t in self._taps}
+        for uid in [u for u in self._tap_gpu if u not in live]:
+            self._tap_gpu.pop(uid).delete()
+        for tap in list(self._taps):
+            tg = self._tap_gpu.get(tap.uid)
+            if tg is None:
+                tg = self._tap_gpu[tap.uid] = _TapGPU()
+            self._collect_tap(tap, tg, block=False)
+            if now < tap.next_due:
+                continue
+            period = 1.0 / max(tap.fps, 1.0)
+            tap.next_due = now + period if tap.next_due == 0.0 or now - tap.next_due > period \
+                else tap.next_due + period
+            src = self._tap_source(tap.source)
+            if src is None:
+                continue
+            tex, sw, sh = src
+            w, h = (tap.width or sw), (tap.height or sh)
+            if tap.nv12:
+                w, h = max(2, w - w % 2), max(2, h - h % 2)
+            tg.ensure(w, h, tap.nv12)
+            if len(tg.pending) >= tg.RING:
+                self._collect_tap(tap, tg, block=True)
+            tg.fb.bind()
+            if tap.nv12:
+                prog = self._tap_nv12_prog
+                prog.use()
+                prog.set_vec2("u_size", float(w), float(h))
+            else:
+                prog = self._tap_prog
+                prog.use()
+                prog.set_int("u_flip", 0)
+                prog.set_int("u_swap_rb", 1 if tap.bgra else 0)
+            prog.set_int("u_tex", 0)
+            prog.set_int("u_opaque", 1 if tap.opaque else 0)
+            tex.bind(0)
+            self._draw_quad()
+            idx = tg.next
+            tg.next = (tg.next + 1) % tg.RING
+            GL.glBindBuffer(GL.GL_PIXEL_PACK_BUFFER, tg.pbos[idx])
+            GL.glPixelStorei(GL.GL_PACK_ALIGNMENT, 1)
+            if tap.nv12:
+                GL.glReadPixels(0, 0, w, h * 3 // 2, GL.GL_RED, GL.GL_UNSIGNED_BYTE, ctypes.c_void_p(0))
+            else:
+                GL.glReadPixels(0, 0, w, h, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, ctypes.c_void_p(0))
+            GL.glBindBuffer(GL.GL_PIXEL_PACK_BUFFER, 0)
+            fence = GL.glFenceSync(GL.GL_SYNC_GPU_COMMANDS_COMPLETE, 0)
+            tg.pending.append((idx, fence, now, w, h))
+
+    def _collect_tap(self, tap, tg: _TapGPU, block: bool) -> None:
+        while tg.pending:
+            idx, fence, t, w, h = tg.pending[0]
+            status = GL.glClientWaitSync(fence, GL.GL_SYNC_FLUSH_COMMANDS_BIT,
+                                         50_000_000 if block else 0)
+            if status not in (GL.GL_ALREADY_SIGNALED, GL.GL_CONDITION_SATISFIED):
+                return
+            tg.pending.pop(0)
+            GL.glDeleteSync(fence)
+            shape = (h * 3 // 2, w) if tg.nv12 else (h, w, 4)
+            nbytes = int(np.prod(shape))
+            GL.glBindBuffer(GL.GL_PIXEL_PACK_BUFFER, tg.pbos[idx])
+            ptr = GL.glMapBufferRange(GL.GL_PIXEL_PACK_BUFFER, 0, nbytes, GL.GL_MAP_READ_BIT)
+            frame = None
+            if ptr:
+                frame = np.empty(shape, np.uint8)
+                base = ptr if isinstance(ptr, int) else ctypes.cast(ptr, ctypes.c_void_p).value
+                _memmove_gil(frame.ctypes.data, base, nbytes)
+            GL.glUnmapBuffer(GL.GL_PIXEL_PACK_BUFFER)
+            GL.glBindBuffer(GL.GL_PIXEL_PACK_BUFFER, 0)
+            if frame is not None:
+                try:
+                    tap.callback(frame, t)
+                except Exception:  # noqa: BLE001 - a consumer must not break rendering
+                    log.exception("Frame tap consumer failed")
+            block = False
+
+    # --- diagnostics ---------------------------------------------------------
+    def read_texture(self, which: str = "output") -> np.ndarray | None:
+        """Read back a rendered texture as an RGBA array (tests / screenshots).
+
+        which: "output", "composition", "layer:<uid>" or "clip:<uid>"."""
+        if self._ctx is None or not self._ctx.makeCurrent(self._surface):
+            return None
+        try:
+            fbo_id, w, h = None, 0, 0
+            pp = {"output": self._out, "composition": self._comp}.get(which)
+            if pp is not None:
+                fbo_id, w, h = pp.front.id, pp.width, pp.height
+            elif which.startswith("layer:") and which[6:] in self._layer_fb:
+                fb = self._layer_fb[which[6:]]
+                fbo_id, w, h = fb.id, fb.width, fb.height
+            elif which.startswith("clip:") and which[5:] in self._clips:
+                gpu = self._clips[which[5:]]
+                if gpu.pp is None:
+                    return None
+                fbo_id, (w, h) = gpu.pp.front.id, (gpu.pp.width, gpu.pp.height)
+            if fbo_id is None:
+                return None
+            GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, fbo_id)
+            GL.glPixelStorei(GL.GL_PACK_ALIGNMENT, 1)
+            data = GL.glReadPixels(0, 0, w, h, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE)
+            arr = np.frombuffer(data, np.uint8).reshape(h, w, 4)
+            GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, 0)
+            return arr.copy()
+        finally:
+            self._ctx.doneCurrent()

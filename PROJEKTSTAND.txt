@@ -1,0 +1,212 @@
+LUMINA – PROJEKTSTAND & ÜBERGABE
+=================================
+Stand: 14.12.2026 · App-Version 0.2.0 · Projektformat v2
+Projektordner: C:\Users\felix\Documents\ClaudeProject\Mixer
+
+Diese Datei fasst alles zusammen, was man braucht, um beim nächsten Mal direkt weiterzuarbeiten.
+Ausführliche Doku: README.md, docs\ARCHITECTURE.md, docs\EXTENSIONS.md, docs\BUILD.md
+
+
+1. WAS IST LUMINA?
+------------------
+Echtzeit-Videomixer + Projection-Mapping für Windows (wie Resolume, eigene Umsetzung).
+Technik: Python 3.12 · PySide6 (Qt) · OpenGL 3.3 Core · PyAV (FFmpeg) · ausgeliefert als EXE (PyInstaller, One-Folder).
+UI-Texte englisch, Doku/Kommunikation deutsch.
+
+
+2. UMGEBUNG & BEFEHLE
+---------------------
+Kein System-Python! Immer die venv benutzen:
+    .venv\Scripts\python.exe                      (Python 3.12, angelegt mit uv)
+    uv pip install --python .venv\Scripts\python.exe <paket>
+
+Starten:              .venv\Scripts\python.exe main.py
+Tests (64 Stück):     .venv\Scripts\python.exe -m pytest tests -q            (~32 s, alle grün)
+Testmedien erzeugen:  .venv\Scripts\python.exe tools\make_test_media.py      (einmalig → testmedia\)
+GUI-Smoke-Test:       .venv\Scripts\python.exe tools\smoke_test.py 20 <ausgabeordner>
+Lint:                 .venv\Scripts\ruff.exe check <dateien> --select F
+EXE bauen:            build.bat  bzw.  powershell -ExecutionPolicy Bypass -File build.ps1 -SkipTests
+                      → dist\Lumina\Lumina.exe (~260 MB Ordner)
+EXE-Selbsttest:       dist\Lumina\Lumina.exe --selftest testmedia
+                      → Exit-Code 0 = OK, Bericht in %APPDATA%\Lumina\selftest.txt
+Log:                  %APPDATA%\Lumina\lumina.log
+
+Hardware des Entwicklungsrechners:
+- Intel Iris Plus iGPU (OpenGL 3.3), i7-1065G7 (4 Kerne), EIN Display 1920x1080 @125 %
+  → Output-Fenster im Fenstermodus testen (Vollbild verdeckt die UI).
+- Webcam "HP Wide Vision HD Camera"
+- NDI-Runtime 6.2 nur über TouchDesigner: C:\Program Files\Derivative\TouchDesigner\bin
+- H.264-Encoder: h264_qsv (erstes Öffnen ~2,5 s), libx264, mpeg4. NVENC/AMF nicht vorhanden.
+- Keine MIDI-Hardware (MIDI nur mit simulierten Nachrichten getestet).
+- Testvideos: zwei Bildschirmaufnahmen im Projektordner + testmedia\.
+
+Umgebungsvariablen:
+- LUMINA_NO_PBO=1     direkte Textur-Uploads statt PBO (Fallback bei Treiberproblemen)
+- LUMINA_NDI_DLL=...  voller Pfad zu Processing.NDI.Lib.x64.dll
+- LUMINA_GL_DEBUG=1   GL-Fehlerprüfung
+
+
+3. ARCHITEKTUR-GRUNDREGELN
+--------------------------
+- Modelle = reiner Zustand + Qt-Signale (Session und Untermodelle). Keine GPU/Widgets darin.
+- Engines beobachten Modelle: PlaybackManager, RenderEngine, AudioEngine, AudioAnalyzer, ModulationEngine,
+  ControlManager, OutputManager, NdiOutputManager, RecordManager (alle in lumina/app.py → Services).
+- UI ändert NUR Modelle, nie Engines direkt.
+- Bildverarbeitung komplett auf der GPU; CPU dekodiert nur.
+- Ein zentraler Offscreen-GL-Kontext (geteilt mit allen Views); Ping-Pong-FBOs.
+- Textur-Konvention: Zeile 0 = oberer Bildrand (uv.y = 0 oben).
+- QPainter NIE direkt auf QOpenGLWidget (blockiert ~15 ms) → Overlay-Kind-Widget (TextureView.overlay).
+- Erweiterungen über Registries (Effekte, Live-Quellen, Projekt-Abschnitte EXTRA_SECTIONS).
+
+
+4. MODULE (lumina\)
+-------------------
+app.py              Bootstrap, configure_opengl(), Services (erzeugt/startet/stoppt alle Engines)
+session.py          Gesamtzustand: media, layers, crossfader, clock, modulation, mapping, output, presets,
+                    ndi (NdiOutputs), audio_settings, control, recording, strobe_limit_hz; Dirty-Tracking
+core/               ParamSpec (FloatParam, BoolParam, ChoiceParam, FileParam), Enums (BLEND_MODES, TRANSITIONS), Pfade, IDs
+media/              Library, Probe, Thumbnails, frame_preview
+playback/           Decoder-Threads (video_source.py), FrameData (frames.py), Audio-Engine (mit analysis_tap / add_tap)
+clips/              Clip-Modell, transform.py (TRANSFORM_SPECS, inverse_uv_matrix)
+layers/             Layer (Clips pro Spalte, Transitions), LayerStack = Deck (Spalten, launch_column, Default-Transition)
+mixing/             crossfader.py (A/B, Kurven Linear / Constant Power)
+inputs/             live.py (LiveHub + SharedCapture, Referenzzählung), camera.py (Qt Multimedia)
+ndi/                lib.py (ctypes-Bindung, DLL-Suche), receiver.py (NDIFinder + NDIReceiverCapture),
+                    sender.py (NdiOutputConfig, NdiOutputs, NdiSender, NdiOutputManager)
+sync/               clock.py (BPM, Tap, DIVISIONS, Beat-Phase aus der Zeit)
+audio/              analyzer.py (FFT 2048, Bänder, Auto-Gain, Onset-Beat; Quelle interner Mix oder Gerät)
+modulation/         Modulator-Modell, Quellen (LFO/Beat/Audio/MIDI/OSC), Auswertung beim Rendern
+control/            targets.py (Parameter-Adressen + resolve), manager.py (Mappings, Learn, ControlModel),
+                    midi.py (python-rtmidi), osc.py (python-osc, Bridge In/Out)
+capture/            tap.py (FrameTap: GPU-Skalierung, PBO-Readback, optional NV12), recorder.py (Recording, RecordManager)
+effects/            base.py (EffectDefinition, Registry), builtin.py, builtin_more.py (neue Effekte, WRAP_GLSL, NOISE_GLSL),
+                    Presets, Plugin-Loader
+render/             engine.py (RenderEngine, _Planes mit PBO-Upload, FrameTaps), gl.py, shaders.py, views.py, resources.py (LUT-Loader)
+mapping/            Flächen, Homographie, MappingModel (+Undo)
+output/             Display-Erkennung, Output-Fenster
+project/io.py       Speichern/Laden, FORMAT_VERSION = 2, migrate() für v1
+selftest.py         --selftest der EXE
+ui/                 main_window.py (Docks, Menüs, Kontextmenüs für Regler), clip_grid.py, inspector_panel.py,
+                    transform_view.py (Gizmo), control_panels.py (Transport, Audio, Modulation, Control, NDI, Record),
+                    preview_panel.py, library_panel.py, widgets.py (ValueSlider, NumericSlider, UiClock), mapping_editor ...
+                    (layers_panel.py = alter Mixer, nicht mehr angedockt, Datei bleibt)
+
+
+5. FUNKTIONSUMFANG 0.2 (umgesetzt + getestet)
+---------------------------------------------
+P1 Transform & Eingänge
+  - Transform pro Clip: pos_x/pos_y, scale, scale_x/scale_y, rotation, anchor_x/anchor_y; Regler + Zahlenfelder + Reset;
+    Gizmo in der Composition-Ansicht (Ecken uniform, Kanten X/Y, Drehgriff, Shift-Raster, Pfeiltasten).
+  - Dateien MP4/MOV/AVI/MKV/WebM/PNG/JPG/GIF/WebP; Webcams/USB/Capture-Cards; Gerät wird nur einmal geöffnet.
+  - Clip-Grid (Dock "Clips"): Layer × Spalten, Live-Vorschau, Badges, Drag & Drop, Ctrl = kopieren,
+    Del/Ctrl+C/V/D/Enter, Spaltenkopf = Spalte starten, Zellgröße.
+P2 Mischen
+  - Blend Modes (8: Normal, Add, Multiply, Screen, Overlay, Difference, Lighten, Darken) pro Layer + Clip-Override.
+  - Transitions Cut/Crossfade/Fade to Black/Fade to White/Dissolve mit Dauer (global oder pro Layer).
+  - A/B-Crossfader in der Transport-Leiste.
+P3 NDI / MIDI / OSC
+  - NDI In (Discovery, Empfänger geteilt), NDI Out beliebig oft (Composition/Output/Layer, Größe, FPS).
+    WICHTIG: Receiver muss die URL über den Finder auflösen (nur per Name verbinden liefert 0 Frames).
+  - MIDI-Learn (Rechtsklick auf Regler/Clip/Spalte/Layer/Crossfader), Modi absolute/toggle/trigger.
+  - OSC In Port 7000, Out 127.0.0.1:7001; feste /lumina/...-Adressen + frei lernbar (Liste in docs\EXTENSIONS.md).
+P4 Sync & Modulation
+  - BPM manuell/Tap/÷2/×2/Resync; Audio-Bänder; Modulatoren (add/range, gain, smoothing, invert, division, phase).
+P5 Effekte: 47 Stück, inkl. Chroma Key, Auto Mask, Mask/Crop, Levels, Exposure, Thermal, LUT (.cube), LoRez,
+    PointGrid, Dots, PolkaDot, Trails, Delay RGB, Strobe (Warnung > 3 Hz, globales Limit Standard 3 Hz),
+    Shift RGB, Shift Glitch, Displace, Distortion, Wave Warp, Goo, Twisted, Mirror, Kaleidoscope, Tile, Slide,
+    Tunnel, Stingy Sphere, Transform.
+P6 Recording: Composition/Output/Layer gleichzeitig; MP4/MOV/MKV H.264 (Auto: QSV/NVENC/AMF, sonst x264),
+    ProRes 422/HQ, HAP; Audio AAC; Pause/Stop; Encoder werden vor Aufnahmebeginn geöffnet ("starting").
+P7 Kompatibilität: v1-Projekte werden migriert (jeder alte Layer → Clip in Spalte 1); Test mit echter
+    v0.1-Datei tests\data\v1_project.lumina.
+
+Tastenkürzel neu: Ctrl+1..9 Spalte starten · Ctrl+Backspace alles leeren · Ctrl+Space Tap ·
+Ctrl+Shift+Space Resync · Esc bricht Learn ab · Edit → Strobe Safety Limit…
+
+
+6. WICHTIGE SCHNITTSTELLEN (Kurzfassung)
+----------------------------------------
+Parameter-Adressen (control/targets.py, für Modulation/MIDI/OSC/Kontextmenüs):
+    layer:<uid>:opacity|volume|visible|muted|playing|blend_mode   layer:<uid>:clear   layer:<uid>:launch:<col>
+    clip:<uid>:opacity|speed|loop|transform.<name>               clip:<uid>:launch
+    fx:<effekt-uid>:<param>|enabled      column:<i>:launch
+    global:crossfader|crossfader_enabled|bpm|transition_duration  global:tap|resync|clear_all
+MIDI-Schlüssel: cc/<kanal>/<nr>, note/<kanal>/<nr>, pb/<kanal>; als Modulationsquelle "midi:cc/1/7", OSC "osc:/adresse".
+Controller-Eingang: ControlManager.post(source, key, value, args=()) aus beliebigem Thread.
+Effekt: EffectDefinition(id, name, category, glsl, params, passes, feedback, history, history_taps,
+        uniforms, prepare(values, ctx)); globale Uniforms u_time, u_beat, u_bpm, u_audio, u_rand, u_resolution, u_texel.
+Live-Quelle: SharedCapture ableiten, publish(FrameData) aufrufen, HUB.register_kind("art", Klasse).
+FrameTap(source, callback, width, height, fps, bgra, opaque, nv12) – source "composition" | "output" | "layer:<uid>".
+Projekt: neue Abschnitte über EXTRA_SECTIONS in project/io.py registrieren; Versionswechsel → migrate().
+
+
+7. PERFORMANCE – STAND & GELERNTES
+----------------------------------
+Messwerte (dieser Laptop, Komposition 1920x1080):
+  - 4 Layer 1080p30 mit je 2 Effekten: 60 fps (~10 ms Render)
+  - während Crossfade (8 Videos dekodieren): ~41 fps
+  - + 1080p-Aufnahme über QSV: ~46 fps, keine Frame-Duplikate
+  - 8 Layer 1080p mit Effekten: 34–49 fps (Grenze: CPU-Dekodierung)
+  - GUI-Smoke-Test steady state: ~29–36 fps mit allen Panels (vorher 22)
+Optimierungen in 0.2:
+  - Zero-Copy-Frames aus PyAV (FrameData.owner hält den AVFrame), Upload über PBO-Ring (3 Puffer, UNSYNCHRONIZED).
+  - Kopie in den PBO mit GIL-haltendem memmove (_memmove_gil in render/engine.py): ctypes-Aufrufe, die den GIL
+    abgeben, warteten bis zu 5 ms (switchinterval) auf Decoder-Threads.
+  - UiClock (ui/widgets.py): alle periodischen UI-Repaints hängen an engine.frame_rendered (max. 30 Hz).
+    Grund: Fenster mit QOpenGLWidgets werden bei JEDEM Raster-Repaint komplett per GL zusammengesetzt.
+    → Neue Anzeigen mit Animation immer an ui_clock().tick hängen, NICHT eigene QTimer.
+  - Recording: GPU wandelt nach NV12 (BT.709 limited, im Container markiert) → 3 MB statt 8 MB Readback.
+  - Hardware-Decoding (d3d11va/dxva2) getestet: 5–10x LANGSAMER als Software für 1080p → nicht aktiviert.
+Profiling-Tipp: cProfile vermischt hier Threads; besser Sampling des Main-Threads über sys._current_frames().
+Hinweis: der erste fps-Messwert nach Start ist durch Shader-Kompilierung verfälscht (kein echter Fehler).
+
+
+8. BEKANNTE GRENZEN / OFFENE PUNKTE
+-----------------------------------
+- Viele 1080p-Videos gleichzeitig: CPU-Dekodierung ist die Grenze (8 Videos + FX + Aufnahme überfordert den Laptop;
+  Aufnahme behält Echtzeitlänge durch Frame-Duplikate).
+- Ton in Aufnahmen ca. 0,1 s hinter dem Bild (Puffer des Audio-Mixers).
+- Slide-Effekt springt, wenn die Geschwindigkeit während des Laufens geändert wird.
+- Nur 8 Blend Modes (leicht erweiterbar: core/enums.BLEND_MODES + render/shaders.BLEND_FUNCS).
+- NDI-DLL nicht gebündelt (Lizenz) – Anwender braucht NDI Tools/Runtime.
+- MIDI nicht mit echter Hardware getestet.
+- Kein globales Undo (nur Mapping hat Undo/Redo).
+- Mapping: kein Edge Blending, keine Bezier-Kanten; nur ein Beamer-Output mit Mapping.
+- NDI Out sendet BGRA (UYVY wäre halbe Bandbreite – mögliche Optimierung).
+
+
+9. IDEEN FÜR DIE NÄCHSTEN SCHRITTE
+----------------------------------
+1. Wiedergabe von HAP/DXV (GPU-dekomprimierbar) oder D3D11-GL-Interop → viel mehr gleichzeitige Videos.
+2. Mehrere Beamer-Outputs mit eigenem Mapping; Edge Blending / Soft Edges.
+3. Globales Undo/Redo (Command-Stack über Modelle).
+4. Weitere Blend Modes (Subtract, Exclusion, Hue, Color, Luminosity …).
+5. Audio-Versatz in Aufnahmen ausgleichen; NDI Out in UYVY.
+6. Spout-/Screen-Capture-Eingang (als SharedCapture), Generatoren (Farbe, Text, Shader-Quellen).
+7. Timeline/Automation, Cue-Listen.
+8. Echten MIDI-Controller testen, ggf. Controller-Feedback (LEDs).
+
+
+10. TESTS (tests\)
+------------------
+conftest.py           qapp + session-weites "services"-Fixture; pump(services, sekunden) verarbeitet Events
+test_formats/playback/render/models/mapping_editor   Basis aus 0.1
+test_clips.py         Clip-Grid, Transitions, Crossfader, Transform
+test_effects.py       alle 47 Effekte kompilieren/rendern, Chroma Key, LUT, Strobe-Limit, Trails/Delay
+test_control.py       Audio-Bänder, Onset, Modulation, MIDI-Learn, OSC In/Out, Persistenz
+test_recording.py     H.264 (x264 + QSV) mit Pause, MKV skaliert, ProRes, Audio, Farb-/Orientierungstest NV12
+test_ui.py            Grid-Klicks/Tasten, Gizmo, Regler-Kontextmenü + Learn
+test_live.py          Webcam geteilt (Refcount) + NDI-Loopback (braucht Kamera/NDI-Runtime)
+test_compat.py        lädt echtes v0.1-Projekt, rendert, speichert als v2, lädt neu
+Hinweis: Die Backup-Kopie der alten Version 0.1 lag nur temporär im Scratchpad und ist ggf. weg;
+die v1-Testdatei in tests\data\ bleibt erhalten.
+
+
+11. ARBEITSWEISE (Wunsch des Nutzers)
+-------------------------------------
+- Bestehende, funktionierende Funktionen nicht neu bauen oder überschreiben; erst Code analysieren.
+- Alte Projekte/Presets/Medien/Mappings müssen weiter funktionieren (Versionierung + Migration).
+- Alles echt umsetzen (keine UI-Platzhalter), jede Erweiterung direkt testen.
+- Echtzeit-Performance erhalten, schwere Effekte auf der GPU, niedrige Latenz für Webcam/NDI.
+- Nach jeder Phase lauffähige Version; Build-Konfiguration (lumina.spec, requirements.txt) mitpflegen.
+- Wenn etwas nicht sinnvoll/performant ist: erklären und Alternative vorschlagen.
