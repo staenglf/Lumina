@@ -117,3 +117,92 @@ def test_param_context_menu_offers_modulation_and_learn(window, services):
     services.control.process()
     assert services.session.control.for_target(f"layer:{l1.uid}:opacity")
     assert w._is_controlled(f"layer:{l1.uid}:opacity")
+
+
+def test_grid_click_on_running_clip_stops_it(window, services):
+    w, l1, l2 = window
+    grid = w.grid
+    QTest.mouseClick(grid.canvas, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                     _cell_center(grid, l2, 0))
+    assert l2.active_column == 0
+    QTest.mouseClick(grid.canvas, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                     _cell_center(grid, l2, 0))
+    assert l2.active_column is None
+    # Ctrl+click on a running clip only selects it
+    l2.trigger(0, transition=False)
+    QTest.mouseClick(grid.canvas, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ControlModifier,
+                     _cell_center(grid, l2, 0))
+    assert l2.active_column == 0
+
+
+def test_slider_double_click_types_value(window, services):
+    from lumina.ui.widgets import ValueSlider
+    s = ValueSlider("Amount", 0.0, 100.0, 25.0, decimals=1, suffix=" px")
+    s.resize(200, 20)
+    s.show()
+    got = []
+    s.valueChanged.connect(got.append)
+    QTest.mouseDClick(s, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(180, 10))
+    assert s.value() == 25.0                       # the first click's jump is undone
+    assert s._editor is not None and s._editor.text() == "25.0"
+    s._editor.setText("42,5 px")
+    QTest.keyClick(s._editor, Qt.Key.Key_Return)
+    assert s.value() == 42.5 and s._editor is None
+    s.start_inline_edit().setText("7")
+    QTest.keyClick(s._editor, Qt.Key.Key_Escape)
+    assert s.value() == 42.5
+    s.close()
+
+
+def test_inspector_sections_collapse(window, services):
+    from PySide6.QtCore import QSettings
+    w, l1, l2 = window
+    insp = w.inspector
+    for sec in (insp.sec_effects, insp.sec_transform, insp.sec_playback, insp.sec_transition, insp.sec_master):
+        expanded = sec.is_expanded()
+        sec.header.click()
+        assert sec.is_expanded() != expanded and sec.body.isVisible() != expanded
+        assert str(QSettings().value(f"ui/sections/{sec.key}")).lower() in ("true", "false")
+        sec.header.click()
+        assert sec.is_expanded() == expanded
+
+
+def test_composition_effects_editor(window, services):
+    w, l1, l2 = window
+    s = services.session
+    editor = w.inspector.master_editor
+    s.master_fx.add_effect("gradient_map")
+    assert len(editor.cards) == 1 and "(1)" in w.inspector.sec_master.header.text()
+    s.master_fx.clear()
+    assert not editor.cards
+
+
+def test_grid_thumbnail_shows_effects(window, services):
+    import numpy as np
+    w, l1, l2 = window
+    grid = w.grid
+    services.thumbnails.wait(5000)
+    services.app.processEvents()
+    clip = l1.clip_at(0)
+    raw = grid.clip_image(clip)
+    assert raw is not None
+    inst = clip.add_effect("invert")
+    try:
+        grid.clip_image(clip)                      # schedules the render
+        grid._render_fx_thumbnails()
+        img = grid.clip_image(clip)
+        assert img is not None and img is not raw
+
+        def mean_rgb(im):
+            from PySide6.QtGui import QImage
+            im = im.convertToFormat(QImage.Format.Format_RGBA8888)
+            a = np.frombuffer(im.constBits(), np.uint8, count=im.sizeInBytes()).reshape(im.height(), -1)
+            return a[:, :im.width() * 4].reshape(im.height(), im.width(), 4)[..., :3].mean()
+        assert abs(mean_rgb(img) - (255 - mean_rgb(raw))) < 12
+        # changing a parameter invalidates the thumbnail
+        clip.set_effect_value(inst.uid, "amount", 0.0)
+        assert grid.clip_image(clip) is img and clip.uid in grid._fx_pending
+        grid._render_fx_thumbnails()
+        assert abs(mean_rgb(grid.clip_image(clip)) - mean_rgb(raw)) < 12
+    finally:
+        clip.remove_effect(inst.uid)

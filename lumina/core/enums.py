@@ -14,6 +14,8 @@ BLEND_MODES: tuple[str, ...] = (
     "Difference",
     "Lighten",
     "Darken",
+    "Negate",
+    "Exclusion",
 )
 
 FIT = "fit"

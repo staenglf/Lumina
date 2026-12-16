@@ -21,7 +21,7 @@ Kein System-Python! Immer die venv benutzen:
     uv pip install --python .venv\Scripts\python.exe <paket>
 
 Starten:              .venv\Scripts\python.exe main.py
-Tests (64 Stück):     .venv\Scripts\python.exe -m pytest tests -q            (~32 s, alle grün)
+Tests (78 Stück):     .venv\Scripts\python.exe -m pytest tests -q            (~40 s, alle grün)
 Testmedien erzeugen:  .venv\Scripts\python.exe tools\make_test_media.py      (einmalig → testmedia\)
 GUI-Smoke-Test:       .venv\Scripts\python.exe tools\smoke_test.py 20 <ausgabeordner>
 Lint:                 .venv\Scripts\ruff.exe check <dateien> --select F
@@ -99,9 +99,14 @@ P1 Transform & Eingänge
     Gizmo in der Composition-Ansicht (Ecken uniform, Kanten X/Y, Drehgriff, Shift-Raster, Pfeiltasten).
   - Dateien MP4/MOV/AVI/MKV/WebM/PNG/JPG/GIF/WebP; Webcams/USB/Capture-Cards; Gerät wird nur einmal geöffnet.
   - Clip-Grid (Dock "Clips"): Layer × Spalten, Live-Vorschau, Badges, Drag & Drop, Ctrl = kopieren,
+    Klick auf laufenden Clip = stoppen, Clips mit Effekten zeigen ein durch die Effektkette gerendertes
+    Standbild (RenderEngine.render_effect_thumbnail, neu bei jeder Effektänderung),
     Del/Ctrl+C/V/D/Enter, Spaltenkopf = Spalte starten, Zellgröße.
 P2 Mischen
-  - Blend Modes (8: Normal, Add, Multiply, Screen, Overlay, Difference, Lighten, Darken) pro Layer + Clip-Override.
+  - Blend Modes (10: Normal, Add, Multiply, Screen, Overlay, Difference, Lighten, Darken, Negate, Exclusion)
+    pro Layer + Clip-Override. Composition-Effektkette auf dem fertigen Mix (Inspector, einklappbar).
+  - Inspector-Bereiche einklappbar (Zustand in QSettings), Regler: Doppelklick = Zahl eintippen
+    (Reset auf Standard über Rechtsklick).
   - Transitions Cut/Crossfade/Fade to Black/Fade to White/Dissolve mit Dauer (global oder pro Layer).
   - A/B-Crossfader in der Transport-Leiste.
 P3 NDI / MIDI / OSC
@@ -111,7 +116,8 @@ P3 NDI / MIDI / OSC
   - OSC In Port 7000, Out 127.0.0.1:7001; feste /lumina/...-Adressen + frei lernbar (Liste in docs\EXTENSIONS.md).
 P4 Sync & Modulation
   - BPM manuell/Tap/÷2/×2/Resync; Audio-Bänder; Modulatoren (add/range, gain, smoothing, invert, division, phase).
-P5 Effekte: 47 Stück, inkl. Chroma Key, Auto Mask, Mask/Crop, Levels, Exposure, Thermal, LUT (.cube), LoRez,
+P5 Effekte: 49 Stück (neu: Gradient Map, Noise Bands; Edge/Displace/Trails erweitert;
+    mitgelieferte RazziaCam-Presets aus TouchDesigner), inkl. Chroma Key, Auto Mask, Mask/Crop, Levels, Exposure, Thermal, LUT (.cube), LoRez,
     PointGrid, Dots, PolkaDot, Trails, Delay RGB, Strobe (Warnung > 3 Hz, globales Limit Standard 3 Hz),
     Shift RGB, Shift Glitch, Displace, Distortion, Wave Warp, Goo, Twisted, Mirror, Kaleidoscope, Tile, Slide,
     Tunnel, Stingy Sphere, Transform.
@@ -167,7 +173,7 @@ Hinweis: der erste fps-Messwert nach Start ist durch Shader-Kompilierung verfäl
   Aufnahme behält Echtzeitlänge durch Frame-Duplikate).
 - Ton in Aufnahmen ca. 0,1 s hinter dem Bild (Puffer des Audio-Mixers).
 - Slide-Effekt springt, wenn die Geschwindigkeit während des Laufens geändert wird.
-- Nur 8 Blend Modes (leicht erweiterbar: core/enums.BLEND_MODES + render/shaders.BLEND_FUNCS).
+- 10 Blend Modes (leicht erweiterbar: core/enums.BLEND_MODES + render/shaders.BLEND_FUNCS).
 - NDI-DLL nicht gebündelt (Lizenz) – Anwender braucht NDI Tools/Runtime.
 - MIDI nicht mit echter Hardware getestet.
 - Kein globales Undo (nur Mapping hat Undo/Redo).
@@ -180,7 +186,7 @@ Hinweis: der erste fps-Messwert nach Start ist durch Shader-Kompilierung verfäl
 1. Wiedergabe von HAP/DXV (GPU-dekomprimierbar) oder D3D11-GL-Interop → viel mehr gleichzeitige Videos.
 2. Mehrere Beamer-Outputs mit eigenem Mapping; Edge Blending / Soft Edges.
 3. Globales Undo/Redo (Command-Stack über Modelle).
-4. Weitere Blend Modes (Subtract, Exclusion, Hue, Color, Luminosity …).
+4. Weitere Blend Modes (Subtract, Hue, Color, Luminosity …).
 5. Audio-Versatz in Aufnahmen ausgleichen; NDI Out in UYVY.
 6. Spout-/Screen-Capture-Eingang (als SharedCapture), Generatoren (Farbe, Text, Shader-Quellen).
 7. Timeline/Automation, Cue-Listen.
@@ -192,7 +198,7 @@ Hinweis: der erste fps-Messwert nach Start ist durch Shader-Kompilierung verfäl
 conftest.py           qapp + session-weites "services"-Fixture; pump(services, sekunden) verarbeitet Events
 test_formats/playback/render/models/mapping_editor   Basis aus 0.1
 test_clips.py         Clip-Grid, Transitions, Crossfader, Transform
-test_effects.py       alle 47 Effekte kompilieren/rendern, Chroma Key, LUT, Strobe-Limit, Trails/Delay
+test_effects.py       alle 49 Effekte kompilieren/rendern, Chroma Key, LUT, Strobe-Limit, Trails/Delay
 test_control.py       Audio-Bänder, Onset, Modulation, MIDI-Learn, OSC In/Out, Persistenz
 test_recording.py     H.264 (x264 + QSV) mit Pause, MKV skaliert, ProRes, Audio, Farb-/Orientierungstest NV12
 test_ui.py            Grid-Klicks/Tasten, Gizmo, Regler-Kontextmenü + Learn

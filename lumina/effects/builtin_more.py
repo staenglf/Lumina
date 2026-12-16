@@ -19,6 +19,7 @@ TIME = "Time"
 GLITCH = "Glitch"
 DISTORT = "Distort"
 GEOMETRY = "Geometry"
+FX_VISUAL = "Visual"
 
 WRAP_MODES = ("Clamp", "Transparent", "Repeat", "Mirror")
 
@@ -326,17 +327,35 @@ vec4 effect(sampler2D t, vec2 uv) {
     # ================================================================ time
     EffectDefinition(
         "trails", "Trails", TIME, feedback=True,
-        description="Motion trails: mixes the previous output back in (feedback).",
+        description="Motion trails: mixes the previous output back in (feedback). Drift, Zoom and Rotate move "
+                    "the trail every frame (rising smoke, tunnels), Blur softens it.",
         params=(FloatParam("amount", "Trail Length", 0.85, 0.0, 0.99),
-                ChoiceParam("mode", "Mode", ("Blend", "Lighten", "Add", "Darken"), 1)),
+                ChoiceParam("mode", "Mode", ("Blend", "Lighten", "Add", "Darken"), 1),
+                FloatParam("drift_x", "Drift X", 0.0, -20.0, 20.0, 0.1, "px/f"),
+                FloatParam("drift_y", "Drift Y", 0.0, -20.0, 20.0, 0.1, "px/f"),
+                FloatParam("zoom", "Zoom", 1.0, 0.9, 1.1, 0.001),
+                FloatParam("rotate", "Rotate", 0.0, -5.0, 5.0, 0.05, "°/f"),
+                FloatParam("blur", "Blur", 0.0, 0.0, 8.0, 0.1, "px")),
         glsl="""
+vec4 prev_at(vec2 uv) {
+    vec2 asp = vec2(u_resolution.x / u_resolution.y, 1.0);
+    vec2 p = (uv - 0.5) * asp;
+    float a = radians(p_rotate);
+    p = mat2(cos(a), -sin(a), sin(a), cos(a)) * p / max(p_zoom, 1e-3);
+    vec2 q = p / asp + 0.5 - vec2(p_drift_x, -p_drift_y) * u_texel;
+    if (q.x < 0.0 || q.y < 0.0 || q.x > 1.0 || q.y > 1.0) return vec4(0.0);
+    if (p_blur <= 0.0) return texture(u_prev, q);
+    vec2 o = u_texel * p_blur;
+    return (texture(u_prev, q) * 4.0 + texture(u_prev, q + vec2(o.x, 0.0)) + texture(u_prev, q - vec2(o.x, 0.0))
+            + texture(u_prev, q + vec2(0.0, o.y)) + texture(u_prev, q - vec2(0.0, o.y))) / 8.0;
+}
 vec4 effect(sampler2D t, vec2 uv) {
     vec4 c = texture(t, uv);
-    vec4 p = texture(u_prev, uv) * p_amount;
-    if (p_mode == 0) return mix(c, texture(u_prev, uv), p_amount);
+    vec4 prev = prev_at(uv);
+    vec4 p = prev * p_amount;
+    if (p_mode == 0) return mix(c, prev, p_amount);
     if (p_mode == 1) return max(c, p);
     if (p_mode == 2) return clamp(c + p * 0.5, 0.0, 1.0);
-    vec4 prev = texture(u_prev, uv);
     return mix(c, min(c, prev), p_amount);
 }"""),
     EffectDefinition(
@@ -427,7 +446,9 @@ vec4 effect(sampler2D t, vec2 uv) {
                 FloatParam("angle", "Angle", 45.0, 0.0, 360.0, 1.0, "°"),
                 FloatParam("scale", "Noise Scale", 4.0, 0.5, 40.0, 0.1),
                 FloatParam("speed", "Speed", 0.3, 0.0, 5.0),
-                ChoiceParam("wrap", "Edges", WRAP_MODES, 3)),
+                ChoiceParam("wrap", "Edges", WRAP_MODES, 3),
+                FloatParam("weight_x", "Weight X", 1.0, 0.0, 1.0),
+                FloatParam("weight_y", "Weight Y", 1.0, 0.0, 1.0)),
         glsl=WRAP_GLSL + NOISE_GLSL + """
 vec4 effect(sampler2D t, vec2 uv) {
     vec2 d;
@@ -439,7 +460,7 @@ vec4 effect(sampler2D t, vec2 uv) {
         vec2 q = uv * aspect() * p_scale + vec2(0.0, u_time * p_speed);
         d = vec2(fbm(q), fbm(q + vec2(5.2, 1.3))) * 2.0 - 1.0;
     }
-    return sample_wrap(t, uv + d * p_amount * u_texel, p_wrap);
+    return sample_wrap(t, uv + d * vec2(p_weight_x, p_weight_y) * p_amount * u_texel, p_wrap);
 }"""),
     EffectDefinition(
         "distortion", "Distortion", DISTORT,
@@ -641,6 +662,92 @@ vec4 effect(sampler2D t, vec2 uv) {
     p = rot2(-radians(p_rotation)) * p;
     p /= max(vec2(p_scale * p_scale_x, p_scale * p_scale_y), vec2(1e-4));
     return sample_wrap(t, p / aspect() + 0.5, p_wrap);
+}"""),
+    # ================================================================ gradient map / noise bands
+    EffectDefinition(
+        "gradient_map", "Gradient Map", COLOR,
+        description="Maps brightness to a color gradient with up to 5 stops. 'RGB Independent' looks up each "
+                    "channel separately (like TouchDesigner's Lookup TOP) for psychedelic color mixes.",
+        params=(ChoiceParam("mode", "Lookup", ("Luma", "RGB Independent"), 0),
+                IntParam("stops", "Stops", 3, 2, 5),
+                BoolParam("even", "Even Spacing", True),
+                ColorParam("color1", "Color 1", (0.0, 0.0, 0.0)),
+                FloatParam("pos1", "Position 1", 0.0),
+                ColorParam("color2", "Color 2", (0.85, 0.15, 0.55)),
+                FloatParam("pos2", "Position 2", 0.5),
+                ColorParam("color3", "Color 3", (1.0, 0.9, 0.35)),
+                FloatParam("pos3", "Position 3", 1.0),
+                ColorParam("color4", "Color 4", (0.2, 0.6, 1.0)),
+                FloatParam("pos4", "Position 4", 1.0),
+                ColorParam("color5", "Color 5", (1.0, 1.0, 1.0)),
+                FloatParam("pos5", "Position 5", 1.0),
+                FloatParam("offset", "Offset", 0.0, -1.0, 1.0),
+                FloatParam("speed", "Cycle Speed", 0.0, -2.0, 2.0, 0.01, "/s"),
+                BoolParam("wrap", "Wrap Around", False),
+                FloatParam("amount", "Amount", 1.0)),
+        glsl="""
+vec3 gmap(float t) {
+    int n = clamp(p_stops, 2, 5);
+    vec3 col[5] = vec3[5](p_color1, p_color2, p_color3, p_color4, p_color5);
+    float pos[5] = float[5](p_pos1, p_pos2, p_pos3, p_pos4, p_pos5);
+    if (p_even != 0) {
+        for (int i = 0; i < 5; i++) pos[i] = float(i) / float(n - 1);
+    }
+    t += p_offset + p_speed * mod(u_time, 3600.0);
+    t = p_wrap != 0 ? fract(t) : clamp(t, 0.0, 1.0);
+    if (t <= pos[0]) return col[0];
+    for (int i = 1; i < 5; i++) {
+        if (i >= n) break;
+        if (t <= pos[i]) return mix(col[i - 1], col[i], clamp((t - pos[i - 1]) / max(pos[i] - pos[i - 1], 1e-5), 0.0, 1.0));
+    }
+    return col[n - 1];
+}
+vec4 effect(sampler2D t, vec2 uv) {
+    vec4 c = texture(t, uv);
+    vec3 m;
+    if (p_mode == 1) m = vec3(gmap(c.r).r, gmap(c.g).g, gmap(c.b).b);
+    else m = gmap(luma(c.rgb));
+    c.rgb = mix(c.rgb, m, p_amount);
+    return c;
+}"""),
+    EffectDefinition(
+        "noise_bands", "Noise Bands", FX_VISUAL,
+        description="Animated noise stripes (scan-line flicker) blended over the image.",
+        params=(FloatParam("amount", "Amount", 0.6),
+                FloatParam("bands", "Bands", 256.0, 2.0, 1080.0, 1.0),
+                FloatParam("speed", "Speed", 8.0, 0.0, 60.0, 0.1, "/s"),
+                FloatParam("softness", "Softness", 0.5),
+                FloatParam("contrast", "Contrast", 1.0, 0.0, 4.0),
+                ChoiceParam("blend", "Blend", ("Overlay", "Add", "Multiply", "Screen", "Soft Light"), 0),
+                ChoiceParam("direction", "Direction", ("Horizontal", "Vertical"), 0),
+                BoolParam("mono", "Monochrome", True),
+                BoolParam("sync", "BPM Sync (per beat)", False)),
+        glsl="""
+vec3 band(float b, float tt) {
+    float f = smoothstep(0.0, 1.0, fract(tt));
+    vec3 a = vec3(hash12(vec2(b, floor(tt))), hash12(vec2(b + 17.3, floor(tt))), hash12(vec2(b + 41.7, floor(tt))));
+    vec3 c = vec3(hash12(vec2(b, floor(tt) + 1.0)), hash12(vec2(b + 17.3, floor(tt) + 1.0)),
+                  hash12(vec2(b + 41.7, floor(tt) + 1.0)));
+    vec3 v = mix(a, c, f);
+    return p_mono != 0 ? vec3(v.x) : v;
+}
+vec4 effect(sampler2D t, vec2 uv) {
+    vec4 c = texture(t, uv);
+    float coord = (p_direction == 0 ? uv.y : uv.x) * p_bands;
+    float tt = p_sync != 0 ? u_beat : mod(u_time, 3600.0) * p_speed;
+    float b = floor(coord);
+    float w = smoothstep(1.0 - max(p_softness, 1e-3), 1.0, fract(coord));
+    vec3 n = mix(band(b, tt), band(b + 1.0, tt), w);
+    n = clamp((n - 0.5) * p_contrast + 0.5, 0.0, 1.0);
+    vec3 r;
+    if (p_blend == 1) r = min(c.rgb + n - 0.5, 1.0);
+    else if (p_blend == 2) r = c.rgb * n * 2.0;
+    else if (p_blend == 3) r = 1.0 - (1.0 - c.rgb) * (1.0 - n);
+    else if (p_blend == 4) r = mix(2.0 * c.rgb * n + c.rgb * c.rgb * (1.0 - 2.0 * n),
+                                  sqrt(c.rgb) * (2.0 * n - 1.0) + 2.0 * c.rgb * (1.0 - n), step(0.5, n));
+    else r = mix(2.0 * c.rgb * n, 1.0 - 2.0 * (1.0 - c.rgb) * (1.0 - n), step(0.5, c.rgb));
+    c.rgb = mix(c.rgb, clamp(r, 0.0, 1.0), p_amount);
+    return c;
 }"""),
 ]
 

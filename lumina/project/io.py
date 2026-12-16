@@ -9,6 +9,7 @@ Layout (version 2):
   "deck":    {"columns": [...], "active_column", "transition", ...},
   "crossfader": Crossfader.to_dict(),
   "clock":   {"bpm", "beats_per_bar"},
+  "master_effects": [effect dicts]           # composition effects (after the layer mix)
   "mapping": MappingModel.to_dict(),
   "output":  OutputConfig.to_dict(),
   "presets": {name: [effect dicts]},
@@ -72,6 +73,7 @@ def session_to_dict(session: Session, project_path: Path | None = None) -> dict:
         "control": session.control.to_dict(),
         "recording": session.recording.to_dict(),
         "safety": {"strobe_limit_hz": session.strobe_limit_hz},
+        "master_effects": session.master_fx.to_list(),
         "mapping": session.mapping.to_dict(),
         "output": session.output.to_dict(),
         "presets": session.presets.to_dict(),
@@ -148,6 +150,7 @@ def load_project(session: Session, path: str | Path, restore_output: bool = True
         session.control.load_dict(data.get("control"))
         session.recording.load_dict(data.get("recording"))
         session.strobe_limit_hz = float(data.get("safety", {}).get("strobe_limit_hz", 3.0))
+        session.master_fx.load_list(data.get("master_effects"))
         session.mapping.load_dict(data.get("mapping", {}))
         if restore_output:
             session.output.load_dict(data.get("output", {}))

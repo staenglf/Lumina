@@ -10,6 +10,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
 
+from lumina.effects.chain import EffectChain
 from lumina.effects.presets import PresetLibrary
 from lumina.layers.stack import LayerStack
 from lumina.mapping.model import MappingModel
@@ -36,6 +37,7 @@ class Session(QObject):
         self.mapping = MappingModel(self)
         self.output = OutputConfig(self)
         self.presets = PresetLibrary(preset_dir, self)
+        self.master_fx = EffectChain("Composition", self)   # effects on the finished mix
         self.crossfader = Crossfader(self)
         self.clock = BeatClock(parent=self)
         self.modulation = ModulationModel(self)
@@ -68,6 +70,8 @@ class Session(QObject):
         self.control.changed.connect(self._dirty)
         self.control.mappings_changed.connect(self._dirty)
         self.recording.changed.connect(self._dirty)
+        self.master_fx.effects_changed.connect(self._dirty)
+        self.master_fx.effect_value_changed.connect(self._dirty)
         self._watched_clips: set[str] = set()
 
     # --- dirty tracking ----------------------------------------------------
@@ -139,6 +143,7 @@ class Session(QObject):
             self.audio_settings.load_dict({})
             self.control.clear()
             self.recording.load_dict({})
+            self.master_fx.clear()
             self.strobe_limit_hz = 3.0
             self.composition_size = (1920, 1080)
             self.composition_changed.emit()

@@ -168,11 +168,16 @@ vec4 effect(sampler2D t, vec2 uv) {
 }"""),
     EffectDefinition(
         "edge", "Edge Detection", STYLIZE,
+        description="Sobel edges. 'Draw on Image' paints the edges in Edge Color over the picture "
+                    "(cartoon outlines); Width samples further apart for thicker lines.",
         params=(FloatParam("strength", "Strength", 1.5, 0.0, 6.0), FloatParam("mix", "Original Mix", 0.0),
-                BoolParam("invert", "Invert", False), BoolParam("color", "Keep Color", False)),
+                BoolParam("invert", "Invert", False), BoolParam("color", "Keep Color", False),
+                ColorParam("edge_color", "Edge Color", (1.0, 1.0, 1.0)),
+                FloatParam("width", "Width", 1.0, 0.5, 12.0, 0.1, "px"),
+                BoolParam("overlay", "Draw on Image", False)),
         glsl="""
 vec4 effect(sampler2D t, vec2 uv) {
-    vec2 o = u_texel;
+    vec2 o = u_texel * p_width;
     float tl = luma(texture(t, uv + vec2(-o.x, -o.y)).rgb);
     float tc = luma(texture(t, uv + vec2(0.0, -o.y)).rgb);
     float tr = luma(texture(t, uv + vec2(o.x, -o.y)).rgb);
@@ -186,7 +191,11 @@ vec4 effect(sampler2D t, vec2 uv) {
     float e = clamp(length(vec2(gx, gy)) * p_strength, 0.0, 1.0);
     if (p_invert != 0) e = 1.0 - e;
     vec4 c = texture(t, uv);
-    vec3 edge = p_color != 0 ? c.rgb * e : vec3(e);
+    if (p_overlay != 0) {
+        c.rgb = mix(c.rgb, mix(p_edge_color, c.rgb, p_mix), e);
+        return c;
+    }
+    vec3 edge = (p_color != 0 ? c.rgb : p_edge_color) * e;
     c.rgb = mix(edge, c.rgb, p_mix);
     return c;
 }"""),

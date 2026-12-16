@@ -9,7 +9,7 @@ Lumina ist eine modulare Echtzeit-Videomixer- und Projection-Mapping-Software f�
 |---|---|
 | **Media Library** | Import einzeln/mehrfach/Ordner/Drag & Drop · animierte Video-Thumbnails · Suche · MP4, MOV, AVI, MKV, WebM, PNG, JPG, GIF, WebP (inkl. animiert) · **Webcams, USB-Kameras, Capture-Cards, NDI-Quellen** als Live-Eingänge |
 | **Clip-Grid** | Resolume-artiges Raster aus Layern × Spalten · Live-Vorschau, Badges (Typ, FX, aktiv) · Spalten starten · Clips verschieben/kopieren/duplizieren/löschen per Drag & Drop und Tastatur · Zellgröße einstellbar |
-| **Mixer / Layer** | Opacity, Blend Modes (Normal, Add, Multiply, Screen, Overlay, Difference, Lighten, Darken) pro Layer und optional pro Clip · Lautstärke/Mute · Transitions (Cut, Crossfade, Fade to Black/White, Dissolve) mit Dauer · **A/B-Crossfader** |
+| **Mixer / Layer** | Opacity, Blend Modes (Normal, Add, Multiply, Screen, Overlay, Difference, Lighten, Darken, Negate, Exclusion) pro Layer und optional pro Clip · Lautstärke/Mute · Transitions (Cut, Crossfade, Fade to Black/White, Dissolve) mit Dauer · **A/B-Crossfader** |
 | **Transform** | Position, Skalierung (uniform/X/Y), Rotation, Anker pro Clip · Regler + Zahlenfelder · Maus-Gizmo in der Vorschau |
 | **Effects** | **47 GPU-Effekte** (Farbe, Key & Mask, LUT-Import, Stylize, Feedback/Zeit, Glitch, Distort, Geometrie, Strobe mit Sicherheitslimit) · verkettbar · Presets · Plugin-Effekte |
 | **Sync & Modulation** | BPM-Clock (manuell, Tap, ÷2/×2, Resync) · Audio-FFT (Bass/Mitten/Höhen/Lautstärke/Beat) aus Mix oder Eingangsgerät · LFOs · jeder Parameter modulierbar (Stärke, Min/Max, Glättung, Invert) |

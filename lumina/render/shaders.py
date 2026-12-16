@@ -63,6 +63,8 @@ vec3 blend_mode(int m, vec3 b, vec3 s) {
     if (m == 5) return abs(b - s);                                        // Difference
     if (m == 6) return max(b, s);                                         // Lighten
     if (m == 7) return min(b, s);                                         // Darken
+    if (m == 8) return 1.0 - abs(1.0 - b - s);                            // Negate
+    if (m == 9) return b + s - 2.0 * b * s;                               // Exclusion
     return s;                                                             // Normal
 }
 vec4 blend_over(vec4 base, vec4 src, float opacity, int mode) {
