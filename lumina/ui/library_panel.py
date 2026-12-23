@@ -1,4 +1,4 @@
-"""Media Library panel: thumbnail grid with animated video previews."""
+"""Media Library panel: thumbnail grid with still previews (one frame per video; live inputs as a label)."""
 
 from __future__ import annotations
 
@@ -11,15 +11,31 @@ from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (QAbstractItemView, QFileDialog, QLineEdit, QListView, QMenu, QSlider,
                                QStyle, QStyledItemDelegate, QVBoxLayout, QWidget)
 
-from lumina.media.item import CAMERA, NDI
+from lumina.media.item import CAMERA, GOPRO, NDI
 from lumina.media.library import MediaLibrary
 from lumina.media.probe import file_dialog_filter
 from lumina.media.thumbnails import ThumbnailService
 from lumina.ui import theme
-from lumina.ui.widgets import Toolbar, tool_button, ui_clock
+from lumina.ui.widgets import Toolbar, tool_button
 
 MEDIA_MIME = "application/x-lumina-media"
 UID_ROLE = Qt.ItemDataRole.UserRole + 1
+
+
+def live_label(item) -> str:
+    """Placeholder text for live inputs (no picture: a live preview would cost a decode per frame)."""
+    return {CAMERA: "Cam", NDI: "NDI", GOPRO: "GoPro"}.get(item.kind, "Live")
+
+
+def live_status(item, short: bool = False) -> str:
+    """Connection status of a GoPro (empty for other inputs); "not in use" while no clip plays it."""
+    if item.kind != GOPRO:
+        return ""
+    from lumina.inputs.live import HUB
+    cap = HUB.capture(f"{item.kind}:{item.device}")
+    if cap is None or not hasattr(cap, "status_text"):
+        return "not in use"
+    return cap.status_short() if short else cap.status_text()
 
 
 def media_ids_from_mime(mime: QMimeData) -> list[str]:
@@ -39,6 +55,8 @@ def fill_live_input_menu(menu: QMenu, library: MediaLibrary, on_chosen=None) -> 
         if on_chosen:
             on_chosen(item)
 
+    from lumina.inputs.gopro import DEFAULT_DEVICE, DISPLAY_NAME
+
     head = menu.addAction("Cameras & capture devices")
     head.setEnabled(False)
     cams = list_cameras()
@@ -48,6 +66,9 @@ def fill_live_input_menu(menu: QMenu, library: MediaLibrary, on_chosen=None) -> 
     if not cams:
         a = menu.addAction("   no video capture device found")
         a.setEnabled(False)
+    gp = menu.addAction(f"   {DISPLAY_NAME}", lambda: add(GOPRO, DEFAULT_DEVICE, DISPLAY_NAME))
+    gp.setToolTip("GoPro HERO9+ over its own WLAN (connect this PC to the camera's WLAN first). "
+                  "The stream starts when a clip uses it.")
     menu.addSeparator()
     head = menu.addAction("NDI® sources")
     head.setEnabled(False)
@@ -89,6 +110,9 @@ class MediaListModel(QAbstractListModel):
             item = self.library.get(uid)
             if item:
                 extra = f"\n⚠ {item.error}" if item.error else ""
+                status = live_status(item)
+                if status:
+                    extra += f"\nStatus: {status}"
                 return f"{item.name}\n{item.describe()}\n{item.path}{extra}"
         return None
 
@@ -156,30 +180,40 @@ class MediaDelegate(QStyledItemDelegate):
 
         thumb_rect = QRect(r.x() + 1, r.y() + 1, r.width() - 2, int((r.width() - 2) * 9 / 16))
         p.fillRect(thumb_rect, QColor("#0a0a0b"))
-        frames = self.panel.thumbnails.frames(uid)
-        if frames:
-            speed = 1 if hovered else 4
-            img = frames[(self.panel.tick // speed) % len(frames)] if item.is_video or item.animated else frames[0]
+        frames = [] if item.is_live else self.panel.thumbnails.frames(uid)
+        if item.is_live:
+            f = QFont(p.font()); f.setPointSizeF(15); f.setBold(True); p.setFont(f)
+            p.setPen(QColor({CAMERA: "#6ee06e", NDI: "#9b6dff", GOPRO: "#4fc3f7"}.get(item.kind, theme.TEXT_DIM)))
+            p.drawText(thumb_rect, Qt.AlignmentFlag.AlignCenter, live_label(item))
+            status = live_status(item, short=True)
+            if status:
+                f2 = QFont(p.font()); f2.setPointSizeF(7); f2.setBold(False); p.setFont(f2)
+                color = "#6ee06e" if status.startswith("live") else (theme.DANGER if status.startswith("signal")
+                                                                      else theme.WARN)
+                p.setPen(QColor(color if not status.startswith("not") else theme.TEXT_FAINT))
+                sr = thumb_rect.adjusted(4, 0, -4, -3)
+                p.drawText(sr, Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignHCenter,
+                           p.fontMetrics().elidedText(status, Qt.TextElideMode.ElideRight, sr.width()))
+        elif frames:
+            img = frames[0]
             s = img.size().scaled(thumb_rect.size(), Qt.AspectRatioMode.KeepAspectRatio)
             target = QRect(0, 0, s.width(), s.height())
             target.moveCenter(thumb_rect.center())
             p.drawImage(target, img)
         else:
             p.setPen(QColor(theme.TEXT_FAINT))
-            text = "LIVE — use it in a clip" if item.is_live else ("…" if item.ok else "missing")
-            p.drawText(thumb_rect, Qt.AlignmentFlag.AlignCenter, text)
+            p.drawText(thumb_rect, Qt.AlignmentFlag.AlignCenter, "…" if item.ok else "missing")
 
         # badges
         f = QFont(p.font()); f.setPointSizeF(7); f.setBold(True); p.setFont(f)
-        badge = {CAMERA: "CAM", NDI: "NDI"}.get(item.kind) or \
-            ("VID" if item.is_video else ("ANIM" if item.animated else "IMG"))
-        br = QRect(thumb_rect.x() + 4, thumb_rect.y() + 4, 30 if badge == "ANIM" else 24, 13)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(0, 0, 0, 170))
-        p.drawRoundedRect(br, 2, 2)
-        p.setPen(QColor({CAMERA: "#6ee06e", NDI: "#9b6dff"}.get(item.kind) or
-                        (theme.ACCENT if item.is_video else theme.WARN)))
-        p.drawText(br, Qt.AlignmentFlag.AlignCenter, badge)
+        badge = None if item.is_live else ("VID" if item.is_video else ("ANIM" if item.animated else "IMG"))
+        if badge:
+            br = QRect(thumb_rect.x() + 4, thumb_rect.y() + 4, 30 if badge == "ANIM" else 24, 13)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(0, 0, 0, 170))
+            p.drawRoundedRect(br, 2, 2)
+            p.setPen(QColor(theme.ACCENT if item.is_video else theme.WARN))
+            p.drawText(br, Qt.AlignmentFlag.AlignCenter, badge)
         if item.is_video and item.duration:
             m, s = divmod(int(round(item.duration)), 60)
             txt = f"{m}:{s:02d}"
@@ -249,7 +283,6 @@ class LibraryPanel(QWidget):
         self.library = library
         self.thumbnails = thumbnails
         self.thumb_width = 132
-        self.tick = 0
         self.last_dir = ""
 
         tb = Toolbar()
@@ -303,17 +336,17 @@ class LibraryPanel(QWidget):
         library.item_updated.connect(self.model.refresh)
         library.item_removed.connect(self.thumbnails.forget)
         thumbnails.thumbnails_ready.connect(self.model.refresh)
+        from lumina.inputs.gopro import EVENTS as GOPRO_EVENTS
+        GOPRO_EVENTS.changed.connect(self._on_live_status)    # queued: emitted on worker threads
         for item in library:
             thumbnails.request(item)
 
-        ui_clock().tick.connect(self._advance)            # animated thumbnails ~6 Hz
 
-    def _advance(self, n=0):
-        if n % 5:
-            return
-        self.tick += 1
-        if self.isVisible():
-            self.view.viewport().update()
+    def _on_live_status(self, key: str) -> None:
+        kind, _, device = key.partition(":")
+        item = self.library.find_live(kind, device)
+        if item is not None:
+            self.model.refresh(item.uid)
 
     def _set_thumb_width(self, w: int):
         self.thumb_width = w

@@ -279,3 +279,52 @@ def test_factory_presets_are_valid(tmp_path):
     gm = ghost[-1]
     assert gm.values["color2"] == (0.0, 0.8, 0.547) and gm.values["even"] is False
     assert not list(tmp_path.iterdir())             # factory presets are not written to disk
+
+
+def test_clip_mix_effects_follow_the_active_clip(services, gradient_clip):
+    from lumina.control.targets import resolve
+    clip, layer = gradient_clip
+    s = services.session
+    plain = services.engine.read_texture("composition").astype(int)
+    other = Clip(clip.media_id)
+    layer.set_clip(1, other)
+    inst = clip.mix_fx.add_effect("invert")
+    try:
+        pump(services, 0.1)
+        inverted = services.engine.read_texture("composition").astype(int)
+        assert np.abs(inverted[..., :3] - (255 - plain[..., :3])).max() <= 2
+        # switching to a clip without mix effects switches the look off
+        layer.trigger(1, transition=False)
+        pump(services, 0.1)
+        assert np.abs(services.engine.read_texture("composition").astype(int) - plain).max() <= 2
+        layer.trigger(0, transition=False)
+        pump(services, 0.1)
+        assert np.abs(services.engine.read_texture("composition").astype(int) - inverted).max() <= 2
+        # addressable for modulation / MIDI, saved with the clip, copied with new uids
+        assert "Mix FX" in resolve(s, f"fx:{inst.uid}:amount").label
+        restored = Clip.from_dict(clip.to_dict())
+        assert [e.effect_id for e in restored.mix_fx.effects] == ["invert"]
+        dup = clip.copy()
+        assert dup.mix_fx.effects[0].uid != inst.uid
+    finally:
+        clip.mix_fx.clear()
+        layer.remove_clip(1)
+
+
+def test_frame_based_effects_follow_render_rate(services):
+    """Trails/Delay RGB are specified per 1/60 s: at 30 fps one frame counts double."""
+    engine = services.engine
+    old = engine.fps_limit
+    try:
+        engine.set_fps_limit(30)
+        assert engine.frame_rate_factor == pytest.approx(2.0)
+        pump(services, 0.05)
+        assert engine.fx_ctx["rate"] == pytest.approx(2.0)
+        prep = get_effect("delay_rgb").prepare
+        assert prep({"delay": 4}, {"rate": 2.0})["_hist"] == [2, 4]
+        assert prep({"delay": 4}, {"rate": 1.0})["_hist"] == [4, 8]
+        assert prep({"delay": 1}, {"rate": 2.0})["_hist"] == [1, 2]
+        trails = get_effect("trails")
+        assert "u_rate" in trails.glsl
+    finally:
+        engine.set_fps_limit(old)

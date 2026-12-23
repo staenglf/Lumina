@@ -21,7 +21,7 @@ Kein System-Python! Immer die venv benutzen:
     uv pip install --python .venv\Scripts\python.exe <paket>
 
 Starten:              .venv\Scripts\python.exe main.py
-Tests (78 Stück):     .venv\Scripts\python.exe -m pytest tests -q            (~40 s, alle grün)
+Tests (90 Stück):     .venv\Scripts\python.exe -m pytest tests -q            (~40 s, alle grün)
 Testmedien erzeugen:  .venv\Scripts\python.exe tools\make_test_media.py      (einmalig → testmedia\)
 GUI-Smoke-Test:       .venv\Scripts\python.exe tools\smoke_test.py 20 <ausgabeordner>
 Lint:                 .venv\Scripts\ruff.exe check <dateien> --select F
@@ -104,7 +104,19 @@ P1 Transform & Eingänge
     Del/Ctrl+C/V/D/Enter, Spaltenkopf = Spalte starten, Zellgröße.
 P2 Mischen
   - Blend Modes (10: Normal, Add, Multiply, Screen, Overlay, Difference, Lighten, Darken, Negate, Exclusion)
-    pro Layer + Clip-Override. Composition-Effektkette auf dem fertigen Mix (Inspector, einklappbar).
+    pro Layer + Clip-Override. Composition-Effektkette auf dem fertigen Mix (Inspector, einklappbar);
+    zusätzlich Mix-Effekte pro Clip, die nur wirken, solange der Clip aktiv ist.
+  - GoPro (WLAN) als Live-Quelle (lumina/inputs/gopro.py, Kind "gopro"): Open GoPro HTTP API, Keep-alive,
+    Status connecting/live/signal lost + Akku, Auto-Reconnect, PyAV-Empfang UDP 8554 ohne Puffer,
+    verwirft Frames bei Rückstand. Tests mit Fake-Kamera (tests/fake_gopro.py), Diagnose: tools/gopro_probe.py.
+  - Ressourcen: Grid zeigt Standbilder (Snapshot beim Clip-Start, Effekte darauf), Quellenleiste ein
+    Standbild pro Video, Kameras als "Cam" - keine Livebilder/Animationen in der UI.
+  - Performance (Output-Panel, App-weit in QSettings, lumina/core/performance.py): Renderrate
+    Standard 30 fps, Vorschau-Views max. 30 Hz (Beamer-Ausgang zeigt jedes Bild), neue Projekte
+    1280x720 + "Match source". Trails/Delay RGB rechnen über u_rate auf 60 fps normiert, sehen also
+    bei jeder Renderrate gleich aus. Messung RazziaCam/Webcam: GPU 52 % -> 31 %.
+  - Projekte standardmäßig in Dokumente\Lumina Projekte; Warnung beim Speichern in den Programmordner;
+    build.ps1 bricht ab, wenn in dist\Lumina Projekte/Medien liegen oder Lumina.exe läuft.
   - Inspector-Bereiche einklappbar (Zustand in QSettings), Regler: Doppelklick = Zahl eintippen
     (Reset auf Standard über Rechtsklick).
   - Transitions Cut/Crossfade/Fade to Black/Fade to White/Dissolve mit Dauer (global oder pro Layer).

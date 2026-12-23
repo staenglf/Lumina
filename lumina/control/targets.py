@@ -146,8 +146,10 @@ def _clip_target(session, parts) -> Target | None:
 
 def _fx_target(session, parts) -> Target | None:
     uid, pname = parts[1], parts[2]
-    chains = [(f"{layer.name}/{clip.display_name(session.media)}", clip)
-              for layer, col, clip in session.layers.all_clips()]
+    chains = []
+    for layer, col, clip in session.layers.all_clips():
+        chains.append((f"{layer.name}/{clip.display_name(session.media)}", clip))
+        chains.append((f"{layer.name}/{clip.display_name(session.media)} Mix FX", clip.mix_fx))
     master = getattr(session, "master_fx", None)
     if master is not None:
         chains.append(("Composition FX", master))

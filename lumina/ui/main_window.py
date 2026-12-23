@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 
 from PySide6.QtCore import QByteArray, QSettings, Qt, QTimer
 from PySide6.QtGui import QAction, QGuiApplication, QKeySequence, QShortcut
@@ -63,6 +64,15 @@ class CompositionView(QWidget):
     def _info(self, session):
         w, h = session.composition_size
         self.info.setText(f"{w}×{h}")
+
+
+def _inside_app_folder(path: str) -> bool:
+    """True for paths inside the installed program folder (next to Lumina.exe)."""
+    if not getattr(sys, "frozen", False):
+        return False
+    app_dir = os.path.normcase(os.path.abspath(os.path.dirname(sys.executable)))
+    target = os.path.normcase(os.path.abspath(path))
+    return target == app_dir or target.startswith(app_dir + os.sep)
 
 
 class MainWindow(QMainWindow):
@@ -138,6 +148,9 @@ class MainWindow(QMainWindow):
         self.session.modified_changed.connect(lambda _: self._update_title())
         self.session.path_changed.connect(lambda _: self._update_title())
         services.engine.error.connect(lambda msg: self.statusBar().showMessage(msg, 6000))
+        from lumina.inputs.gopro import EVENTS as GOPRO_EVENTS
+        self._gopro_states: dict[str, str] = {}
+        GOPRO_EVENTS.changed.connect(self._on_gopro_status)
         ui_clock().attach(services.engine)      # periodic UI repaints in step with rendered frames
         services.playback.source_error.connect(
             lambda uid, msg: self.statusBar().showMessage(f"Cannot play media: {msg}", 6000))
@@ -406,7 +419,7 @@ class MainWindow(QMainWindow):
     def open_project_dialog(self):
         if not self._confirm_discard():
             return
-        start = os.path.dirname(self.session.path) if self.session.path else self.settings.value("dirs/project", "")
+        start = os.path.dirname(self.session.path) if self.session.path else self._project_dir()
         path, _ = QFileDialog.getOpenFileName(self, "Open project", start, f"Lumina project (*{PROJECT_EXT})")
         if path:
             self.open_project(path, confirm=False)
@@ -435,9 +448,34 @@ class MainWindow(QMainWindow):
         return self._save(self.session.path)
 
     def save_project_as(self) -> bool:
-        start = self.session.path or os.path.join(self.settings.value("dirs/project", ""), f"Untitled{PROJECT_EXT}")
+        start = self.session.path
+        if not start or _inside_app_folder(start):
+            start = os.path.join(self._project_dir(), os.path.basename(start or f"Untitled{PROJECT_EXT}"))
         path, _ = QFileDialog.getSaveFileName(self, "Save project", start, f"Lumina project (*{PROJECT_EXT})")
+        if path and _inside_app_folder(path) and QMessageBox.question(
+                self, "Save project",
+                "This is Lumina's program folder. It is replaced when Lumina is updated or rebuilt, and the "
+                "project would be lost.\n\nSave here anyway?") != QMessageBox.StandardButton.Yes:
+            return False
         return self._save(path) if path else False
+
+    def _on_gopro_status(self, key: str) -> None:
+        """Status bar note when a GoPro goes live / loses its signal (not for every fps update)."""
+        from lumina.inputs.live import HUB
+        cap = HUB.capture(key)
+        if cap is None or self._gopro_states.get(key) == cap.state:
+            return
+        self._gopro_states[key] = cap.state
+        self.statusBar().showMessage(f"GoPro: {cap.status_text()}", 8000)
+
+    def _project_dir(self) -> str:
+        """Last project folder, unless that is the program folder (replaced by updates/builds)."""
+        stored = str(self.settings.value("dirs/project", "") or "")
+        if stored and os.path.isdir(stored) and not _inside_app_folder(stored):
+            return stored
+        folder = os.path.join(os.path.expanduser("~"), "Documents", "Lumina Projekte")
+        os.makedirs(folder, exist_ok=True)
+        return folder
 
     def _save(self, path: str) -> bool:
         try:

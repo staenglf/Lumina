@@ -49,7 +49,8 @@ def test_composite_and_effects(services, sample_video):
         l2.add_effect(eid)
     pump(services, 1.0)
     comp = services.engine.read_texture("composition")
-    assert comp is not None and comp.shape[:2] == (1080, 1920)
+    from lumina.core.performance import DEFAULT_COMPOSITION_SIZE
+    assert comp is not None and comp.shape[:2] == DEFAULT_COMPOSITION_SIZE[::-1]
     assert comp[..., :3].mean() > 2, "composition is black"
     # mapping disabled -> output shows the composition
     session.mapping.set_enabled(False)

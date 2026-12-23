@@ -10,7 +10,8 @@ VIDEO = "video"
 IMAGE = "image"
 CAMERA = "camera"     # webcam / USB camera / capture card (device = Media Foundation id)
 NDI = "ndi"           # NDI stream (device = NDI source name "MACHINE (Stream)")
-LIVE_KINDS = (CAMERA, NDI)
+GOPRO = "gopro"       # GoPro over WLAN (device = camera IP, see lumina/inputs/gopro.py)
+LIVE_KINDS = (CAMERA, NDI, GOPRO)
 
 
 @dataclass
@@ -48,6 +49,8 @@ class MediaItem:
             return "Live camera" + (f" · {self.width}×{self.height}" if self.width else "")
         if self.kind == NDI:
             return "NDI stream" + (f" · {self.width}×{self.height}" if self.width else "")
+        if self.kind == GOPRO:
+            return "GoPro (WLAN)" + (f" · {self.width}×{self.height}" if self.width else "")
         parts = [f"{self.width}×{self.height}"]
         if self.is_video:
             parts.append(f"{self.duration:.1f}s @ {self.fps:.0f}fps")

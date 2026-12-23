@@ -371,6 +371,7 @@ class InspectorPanel(QWidget):
         self.session = services.session
         self.clip: Clip | None = None
         self.layer = None
+        self._mix_watched = None
         EffectCard.bpm_getter = lambda: self.session.clock.bpm
 
         # --- clip section
@@ -461,6 +462,11 @@ class InspectorPanel(QWidget):
 
         # --- effect chains
         self.fx_editor = EffectChainEditor(self.session, "clip")
+        self.mix_editor = EffectChainEditor(self.session, "clip mix")
+        mix_hint = QLabel("Run on the whole composition while this clip plays (e.g. the color grade of a "
+                          "look that combines several layers). They switch off with the clip.")
+        mix_hint.setObjectName("dim")
+        mix_hint.setWordWrap(True)
         self.master_editor = EffectChainEditor(self.session, "composition")
         self.master_editor.set_target(self.session.master_fx)
         master_hint = QLabel("Run on the finished mix of all layers (before mapping / output).")
@@ -479,6 +485,9 @@ class InspectorPanel(QWidget):
         ch.addLayout(form)
         self.sec_effects = CollapsibleSection("Effects", "inspector.effects")
         self.sec_effects.add_widget(self.fx_editor)
+        self.sec_mix = CollapsibleSection("Mix effects (while playing)", "inspector.mix", expanded=False)
+        self.sec_mix.add_widget(mix_hint)
+        self.sec_mix.add_widget(self.mix_editor)
         self.sec_transform = CollapsibleSection("Transform", "inspector.transform")
         self.sec_transform.add_widget(tf_box)
         self.sec_playback = CollapsibleSection("Clip playback & mix", "inspector.playback")
@@ -488,8 +497,8 @@ class InspectorPanel(QWidget):
         self.sec_master = CollapsibleSection("Composition effects", "inspector.master", expanded=False)
         self.sec_master.add_widget(master_hint)
         self.sec_master.add_widget(self.master_editor)
-        for w in (self.clip_head, self.sec_effects, self.sec_transform, self.sec_playback, self.sec_transition,
-                  self.sec_master):
+        for w in (self.clip_head, self.sec_effects, self.sec_mix, self.sec_transform, self.sec_playback,
+                  self.sec_transition, self.sec_master):
             cl.addWidget(w)
         cl.addStretch(1)
         self.content = content
@@ -549,6 +558,17 @@ class InspectorPanel(QWidget):
         self._on_clip_changed()
         self._on_layer_changed()
         self.fx_editor.set_target(clip)
+        if self._mix_watched is not None:
+            try:
+                self._mix_watched.effects_changed.disconnect(self._update_mix_title)
+            except (RuntimeError, TypeError):
+                pass
+        self._mix_watched = clip.mix_fx if clip is not None else None
+        if self._mix_watched is not None:
+            self._mix_watched.effects_changed.connect(self._update_mix_title)
+        self.mix_editor.set_target(self._mix_watched)
+        self.sec_mix.setEnabled(clip is not None)
+        self._update_mix_title()
 
     def _update_position_scale(self):
         w, h = self.session.composition_size
@@ -563,7 +583,7 @@ class InspectorPanel(QWidget):
         self.source.blockSignals(True)
         self.source.clear()
         for item in self.session.media:
-            prefix = {"camera": "CAM · ", "ndi": "NDI · ", "image": "IMG · "}.get(item.kind, "VID · ")
+            prefix = {"camera": "CAM · ", "ndi": "NDI · ", "gopro": "GoPro · ", "image": "IMG · "}.get(item.kind, "VID · ")
             self.source.addItem(prefix + item.name, item.uid)
         self.source.blockSignals(False)
         self._sync_source()
@@ -620,6 +640,11 @@ class InspectorPanel(QWidget):
         self.layer_duration.setValue(l.transition_duration)
         if prop == "media_id":
             self._on_clip_changed()
+
+    def _update_mix_title(self):
+        chain = self._mix_watched
+        n = sum(1 for e in chain.effects if e.enabled) if chain is not None else 0
+        self.sec_mix.header.setText(f"MIX EFFECTS (WHILE PLAYING) ({n})" if n else "MIX EFFECTS (WHILE PLAYING)")
 
     def _update_master_title(self):
         n = sum(1 for e in self.session.master_fx.effects if e.enabled)

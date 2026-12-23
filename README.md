@@ -7,7 +7,7 @@ Lumina ist eine modulare Echtzeit-Videomixer- und Projection-Mapping-Software f�
 
 | Bereich | Umfang |
 |---|---|
-| **Media Library** | Import einzeln/mehrfach/Ordner/Drag & Drop · animierte Video-Thumbnails · Suche · MP4, MOV, AVI, MKV, WebM, PNG, JPG, GIF, WebP (inkl. animiert) · **Webcams, USB-Kameras, Capture-Cards, NDI-Quellen** als Live-Eingänge |
+| **Media Library** | Import einzeln/mehrfach/Ordner/Drag & Drop · Standbild-Thumbnails · Suche · MP4, MOV, AVI, MKV, WebM, PNG, JPG, GIF, WebP (inkl. animiert) · **Webcams, USB-Kameras, Capture-Cards, NDI-Quellen, GoPro (WLAN)** als Live-Eingänge |
 | **Clip-Grid** | Resolume-artiges Raster aus Layern × Spalten · Live-Vorschau, Badges (Typ, FX, aktiv) · Spalten starten · Clips verschieben/kopieren/duplizieren/löschen per Drag & Drop und Tastatur · Zellgröße einstellbar |
 | **Mixer / Layer** | Opacity, Blend Modes (Normal, Add, Multiply, Screen, Overlay, Difference, Lighten, Darken, Negate, Exclusion) pro Layer und optional pro Clip · Lautstärke/Mute · Transitions (Cut, Crossfade, Fade to Black/White, Dissolve) mit Dauer · **A/B-Crossfader** |
 | **Transform** | Position, Skalierung (uniform/X/Y), Rotation, Anker pro Clip · Regler + Zahlenfelder · Maus-Gizmo in der Vorschau |
@@ -49,6 +49,36 @@ Die EXE wird mit `build.bat` (Doppelklick) erzeugt – siehe [docs/BUILD.md](doc
 
 Alle Tastenkürzel: *Help → Keyboard Shortcuts*.
 
+## GoPro (WLAN) vor dem Auftritt verbinden
+
+Getestet für die HERO9 Black (Open GoPro HTTP API). Die GoPro verhält sich in Lumina wie eine Webcam:
+alle Effekte, Mix-Effekte und Transform funktionieren, mehrere Clips teilen sich einen Stream.
+
+1. **GoPro einschalten**, *Einstellungen → Verbindungen → Drahtlose Verbindungen* einschalten.
+   Beim ersten Mal den Rechner koppeln (*Gerät verbinden → GoPro Quik*), WLAN-Name und Passwort stehen
+   unter *Kamerainfo*.
+2. **Rechner mit dem WLAN der GoPro verbinden.** Dort gibt es kein Internet; der Rechner bekommt eine
+   Adresse `10.5.5.x`. **VPN trennen** (z. B. Avira Phantom VPN) – ein aktives VPN leitet den Stream um.
+3. **Verbindung prüfen** (empfohlen, ca. 25 s):
+   `.venv\Scripts\python.exe tools\gopro_probe.py 10` – das Skript zeigt, ob die Kamera antwortet,
+   ob UDP-Pakete auf Port 8554 ankommen und ob sie sich dekodieren lassen (Protokoll in
+   `tools\gopro_probe.log`). Es ändert keine Einstellungen.
+4. **In Lumina**: Kamera-Symbol der Media Library → *Cameras & capture devices* → **GoPro (WLAN)**,
+   dann wie eine Webcam in eine Zelle ziehen. Der Stream startet erst, wenn ein Clip läuft, und stoppt,
+   wenn kein Clip ihn mehr nutzt oder Lumina beendet wird.
+5. **Status**: Die Kachel in der Library zeigt *connecting… / live / signal lost* und den Akkustand
+   (Tooltip: Auflösung, fps, Grund bei Problemen); Statuswechsel erscheinen in der Statusleiste.
+   Lumina sendet alle 3 s ein Keep-alive und verbindet sich nach einem Abbruch selbst neu.
+
+Wenn *connecting… (no video on UDP 8554 (firewall / VPN?))* stehen bleibt: Die Kamera antwortet, aber
+ihr Videostream kommt nicht an. Dann eingehendes UDP 8554 für das GoPro-WLAN erlauben (Windows-Firewall
+**und** ggf. die Firewall der Sicherheitssoftware) und das VPN prüfen. Nur ein Programm kann Port 8554
+gleichzeitig nutzen – vorher `ffplay` schließen.
+
+Latenz: Lumina puffert nicht und zeigt immer das neueste Bild; hinkt die Dekodierung hinterher, werden
+Zwischenbilder verworfen, bis sie aufgeholt hat. Gemessen mit simuliertem Stream: ~0,1 s vom Bild bis
+Lumina, ohne Drift. Dazu kommt die Verzögerung der Kamera selbst.
+
 ## Projektstruktur
 
 ```
@@ -62,7 +92,7 @@ lumina/
   layers/               Layer-Modell (Clips pro Spalte, Transitions), LayerStack (Deck)
   clips/                Clip-Modell, Transform
   mixing/               A/B-Crossfader
-  inputs/               Live-Eingänge: Kameras, gemeinsamer LiveHub (ein Gerät = eine Capture)
+  inputs/               Live-Eingänge: Kameras, GoPro (WLAN), gemeinsamer LiveHub (ein Gerät = eine Capture)
   ndi/                  NDI-Runtime-Bindung (ctypes), Receiver + Discovery, Sender/Outputs
   sync/                 BPM-Clock, Tap Tempo
   audio/                Audio-Analyse (FFT-Bänder, Onset)

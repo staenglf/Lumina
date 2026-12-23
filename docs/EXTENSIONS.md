@@ -83,6 +83,9 @@ HUB.register_kind("mycap", MyCapture)     # MediaItem(kind="mycap", path=<device
 * **Composition Effects** (Inspector, Bereich *Composition effects*): eine eigene Effektkette auf dem fertigen
   Mix aller Layer, vor Mapping/Output (`session.master_fx`, Projektabschnitt `master_effects`). Presets,
   Modulation und MIDI/OSC-Learn funktionieren wie bei Clip-Effekten.
+* **Mix effects (while playing)** pro Clip (`clip.mix_fx`, im Projekt `mix_effects`): wirken wie
+  Composition-Effekte, aber nur solange der Clip der aktive Clip seines (sichtbaren) Layers ist. Damit
+  schaltet sich z. B. der Farbverlauf eines Mehr-Layer-Looks mit der Spalte an und aus.
 * **Transitions** beim Clip-Wechsel: Cut, Crossfade, Fade to Black, Fade to White, Dissolve; Dauer global
   (Toolbar im Grid) oder pro Layer (Kontextmenü *Transition*). Beide Clips laufen während der Überblendung
   weiter; die Mischung passiert im Layer-Shader (`LAYER_FS`) in einem Pass.
@@ -209,7 +212,7 @@ EffectDefinition(
 ```
 
 Globale Uniforms in jedem Effekt: `u_time`, `u_beat`, `u_bpm`, `u_audio` (vec4 bass/mid/high/volume),
-`u_rand`, `u_resolution`, `u_texel`. Datei-Parameter (`FileParam`, Kind `FILE`) werden über Ressourcen-Loader in Texturen
+`u_rand`, `u_resolution`, `u_texel`, `u_rate` (Bildlänge relativ zu 60 fps, z. B. 2.0 bei 30 fps: Feedback-Effekte skalieren ihre Schritte pro Bild damit). Datei-Parameter (`FileParam`, Kind `FILE`) werden über Ressourcen-Loader in Texturen
 umgewandelt (`cube_lut`: 3D-LUT als 2D-Streifen, Breite N·N, Höhe N, `x = r + b·N`, `y = g`).
 Helfer in `effects/builtin_more.py`: `WRAP_GLSL` (`sample_wrap` mit Clamp/Transparent/Repeat/Mirror,
 `aspect()`, `rot2()`), `NOISE_GLSL`.

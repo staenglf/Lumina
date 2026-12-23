@@ -8,6 +8,7 @@ Pipeline per tick (all on the GPU, one shared OpenGL context):
     for each layer:  layer canvas (composition sized, transparent)
         = clip A [+ clip B] with transform, clip opacity and transition / crossfader mix
     composition = blend(layer canvases bottom->top, layer opacity, blend mode)
+                  -> composition effects (master chain + mix effects of active clips)
     output      = mapping surfaces (stencil-masked polygons, per-pixel homography)
                   or the composition fitted to the output when mapping is off
     taps        = asynchronous PBO readbacks for recording / NDI
@@ -30,6 +31,7 @@ import numpy as np
 from PySide6.QtCore import QObject, QTimer, Qt, Signal
 from PySide6.QtGui import QOffscreenSurface, QOpenGLContext
 
+from lumina.core.performance import REFERENCE_FPS
 from lumina.clips.transform import TRANSFORM_SPECS, inverse_uv_matrix
 from lumina.core.enums import blend_index, fit_scale
 from lumina.core.params import FILE, FloatParam
@@ -434,6 +436,16 @@ class RenderEngine(QObject):
         self._period = 1.0 / max(1.0, fps)
 
     @property
+    def fps_limit(self) -> float:
+        return 1.0 / self._period
+
+    @property
+    def frame_rate_factor(self) -> float:
+        """Length of one rendered frame in 1/60 s units: frame-based effects scale their per-frame steps
+        by it so they look the same at every render rate."""
+        return self._period * REFERENCE_FPS
+
+    @property
     def time(self) -> float:
         return time.perf_counter() - self._t0
 
@@ -656,6 +668,7 @@ class RenderEngine(QObject):
             eprog.set_vec4("u_audio", audio.get("bass", 0.0), audio.get("mid", 0.0), audio.get("high", 0.0),
                            audio.get("volume", 0.0))
             eprog.set_float("u_rand", ctx.get("rand", 0.0))
+            eprog.set_float("u_rate", ctx.get("rate", 1.0))
             unit = 8
             for spec in defn.params:
                 value = values.get(spec.name, spec.default)
@@ -730,7 +743,7 @@ class RenderEngine(QObject):
             self._frame += 1
             mctx = self.modulation.update(now) if self.modulation is not None else {
                 "beat": self.session.clock.beat(now), "bpm": self.session.clock.bpm, "audio": {}}
-            self.fx_ctx = {"t": now - self._t0, "dt": dt, "beat": mctx["beat"], "bpm": mctx["bpm"],
+            self.fx_ctx = {"t": now - self._t0, "dt": dt, "rate": self.frame_rate_factor, "beat": mctx["beat"], "bpm": mctx["bpm"],
                            "audio": mctx.get("audio", {}), "frame": self._frame, "rand": random.random(),
                            "strobe_limit_hz": self.session.strobe_limit_hz}
             for layer in self.session.layers:
@@ -950,10 +963,20 @@ class RenderEngine(QObject):
             self._draw_quad()
             comp.swap()
 
-    def _render_master_effects(self) -> None:
-        """Composition (master) effect chain on the finished mix."""
+    def composition_effects(self) -> list:
+        """Effects applied to the finished mix: the composition (master) chain, then the mix effects of
+        every visible layer's active clip, bottom to top (a look follows its clip when columns switch)."""
         master = getattr(self.session, "master_fx", None)
-        effects = master.effects if master is not None else []
+        effects = list(master.effects) if master is not None else []
+        for layer in self.session.layers.layers:
+            clip = layer.active_clip
+            if layer.visible and layer.opacity > 0 and clip is not None and clip.mix_fx.effects:
+                effects.extend(clip.mix_fx.effects)
+        return effects
+
+    def _render_master_effects(self) -> None:
+        """Composition effects (master chain + mix effects of active clips) on the finished mix."""
+        effects = self.composition_effects()
         if not any(e.enabled and e.definition is not None for e in effects):
             for st in self._master_fx.values():
                 st.delete()

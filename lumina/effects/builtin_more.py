@@ -83,7 +83,8 @@ def _strobe_prepare(values: dict, ctx: dict) -> dict:
 
 
 def _delay_prepare(values: dict, ctx: dict) -> dict:
-    d = int(values.get("delay", 4))
+    # delay is given in 1/60 s frames: fewer rendered frames back at lower render rates
+    d = max(1, int(round(int(values.get("delay", 4)) / max(ctx.get("rate", 1.0), 1e-3))))
     return {"_hist": [d, 2 * d]}
 
 
@@ -328,7 +329,8 @@ vec4 effect(sampler2D t, vec2 uv) {
     EffectDefinition(
         "trails", "Trails", TIME, feedback=True,
         description="Motion trails: mixes the previous output back in (feedback). Drift, Zoom and Rotate move "
-                    "the trail every frame (rising smoke, tunnels), Blur softens it.",
+                    "the trail every frame (rising smoke, tunnels), Blur softens it. Per-frame values refer "
+                    "to 60 fps and are scaled to the render rate, so the look is the same at 30 fps.",
         params=(FloatParam("amount", "Trail Length", 0.85, 0.0, 0.99),
                 ChoiceParam("mode", "Mode", ("Blend", "Lighten", "Add", "Darken"), 1),
                 FloatParam("drift_x", "Drift X", 0.0, -20.0, 20.0, 0.1, "px/f"),
@@ -341,8 +343,9 @@ vec4 prev_at(vec2 uv) {
     vec2 asp = vec2(u_resolution.x / u_resolution.y, 1.0);
     vec2 p = (uv - 0.5) * asp;
     float a = radians(p_rotate);
-    p = mat2(cos(a), -sin(a), sin(a), cos(a)) * p / max(p_zoom, 1e-3);
-    vec2 q = p / asp + 0.5 - vec2(p_drift_x, -p_drift_y) * u_texel;
+    a *= u_rate;
+    p = mat2(cos(a), -sin(a), sin(a), cos(a)) * p / pow(max(p_zoom, 1e-3), u_rate);
+    vec2 q = p / asp + 0.5 - vec2(p_drift_x, -p_drift_y) * u_texel * u_rate;
     if (q.x < 0.0 || q.y < 0.0 || q.x > 1.0 || q.y > 1.0) return vec4(0.0);
     if (p_blur <= 0.0) return texture(u_prev, q);
     vec2 o = u_texel * p_blur;
@@ -352,11 +355,12 @@ vec4 prev_at(vec2 uv) {
 vec4 effect(sampler2D t, vec2 uv) {
     vec4 c = texture(t, uv);
     vec4 prev = prev_at(uv);
-    vec4 p = prev * p_amount;
-    if (p_mode == 0) return mix(c, prev, p_amount);
+    float k = pow(p_amount, u_rate);          // same decay per second at every render rate
+    vec4 p = prev * k;
+    if (p_mode == 0) return mix(c, prev, k);
     if (p_mode == 1) return max(c, p);
     if (p_mode == 2) return clamp(c + p * 0.5, 0.0, 1.0);
-    return mix(c, min(c, prev), p_amount);
+    return mix(c, min(c, prev), k);
 }"""),
     EffectDefinition(
         "delay_rgb", "Delay RGB", TIME, history=DELAY_HISTORY, history_taps=2, prepare=_delay_prepare,

@@ -10,7 +10,8 @@ rebuilt with Lumina effects (values converted from TD's 640x360 camera to a
 * A  Neon edge trails: two layers with the same camera
        layer 1  "RazziaCam A1 - Base"        (blurred camera, blend Normal)
        layer 2  "RazziaCam A2 - Edge Trails" (set the layer blend mode to Negate)
-     then "RazziaCam A3 - Color" as Composition effect (gradient over the mix).
+     then "RazziaCam A3 - Color" as *Mix effects* of the A2 clip (inspector: "Mix effects (while
+     playing)"), so the gradient over the mix is only active while look A plays.
 * B  Comic: posterize, desaturate, brighten, green + black outlines.
 * C  Ghost: inverted high-contrast negative, rising trails, horizontal wobble,
      flickering noise bands, teal/violet gradient.
