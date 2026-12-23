@@ -78,7 +78,15 @@ class PresetLibrary(QObject):
         self.changed.emit()
         return name
 
+    def load_factory_presets(self) -> None:
+        """Presets shipped with Lumina (see factory_presets.py); user presets loaded later win."""
+        from lumina.effects.factory_presets import FACTORY_PRESETS
+        for name, effects in FACTORY_PRESETS.items():
+            self._presets.setdefault(name, [dict(e, values=dict(e["values"])) for e in effects])
+        self.changed.emit()
+
     def load_user_presets(self) -> None:
+        self.load_factory_presets()
         for path in sorted(self.directory.glob(f"*{PRESET_EXT}")):
             try:
                 self.import_file(path, persist=False)

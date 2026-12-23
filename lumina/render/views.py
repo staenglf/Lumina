@@ -6,6 +6,8 @@ contexts) and draws a texture letterboxed into the current framebuffer.
 
 from __future__ import annotations
 
+import time
+
 from typing import Callable, Optional
 
 from PySide6.QtCore import QRectF, Qt, Signal
@@ -97,7 +99,12 @@ class _Overlay(QWidget):
 
 
 class TextureView(QOpenGLWidget):
-    """Shows an engine texture, letterboxed. Subclasses draw overlays in paint_overlay()."""
+    """Shows an engine texture, letterboxed. Subclasses draw overlays in paint_overlay().
+
+    In-app views repaint at most `max_hz` times per second (set from the performance settings), the
+    projector OutputWindow shows every rendered frame."""
+
+    max_hz: float = 30.0
 
     def __init__(self, engine, provider: TextureProvider | None = None, parent=None,
                  background: QColor = QColor("#0d0e10")):
@@ -111,6 +118,7 @@ class TextureView(QOpenGLWidget):
         self.margin = 0  # logical px around the texture
         self.setMinimumSize(80, 60)
         self.overlay = _Overlay(self)
+        self._last_paint = 0.0
         engine.frame_rendered.connect(self._on_frame)
 
     def set_provider(self, provider: TextureProvider | None) -> None:
@@ -123,7 +131,11 @@ class TextureView(QOpenGLWidget):
         self.overlay.setGeometry(self.rect())
 
     def _on_frame(self) -> None:
-        if self.isVisible():
+        if not self.isVisible():
+            return
+        now = time.perf_counter()
+        if now - self._last_paint >= 1.0 / max(TextureView.max_hz, 1.0) - 0.004:
+            self._last_paint = now
             self.update()
 
     def content_rect(self) -> QRectF:

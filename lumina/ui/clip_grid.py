@@ -3,15 +3,19 @@
 * Layer headers (left, fixed): name, visibility, play/pause, restart, mute, clear, opacity,
   blend mode, volume and playback position of the layer's active clip.
 * Column headers (top): click launches the whole column, right-click edits columns.
-* Cells: one clip each, with thumbnail / live preview, name, input type and FX badge.
-  Click = launch (Ctrl+click = select only), drag = move (Ctrl = copy), drop library media to
+* Cells: one clip each, with a still thumbnail (refreshed when the clip starts), name, input type and FX badge. Clips with
+  effects show a still thumbnail rendered through their effect chain (updated when the chain changes).
+  Click = launch, click on the running clip = stop (Ctrl+click = select only), drag = move (Ctrl = copy), drop library media to
   create clips, Del / Ctrl+C / Ctrl+V / Ctrl+D, right-click menu.
 """
 
 from __future__ import annotations
 
-from PySide6.QtCore import QMimeData, QPoint, QRect, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QDrag, QFont, QKeySequence, QPainter, QPen, QPixmap, QPolygonF
+import time
+
+import numpy as np
+from PySide6.QtCore import QMimeData, QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QDrag, QFont, QImage, QKeySequence, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (QComboBox, QDoubleSpinBox, QFrame, QHBoxLayout,
                                QInputDialog, QLabel, QMenu, QPushButton, QScrollArea, QSlider,
                                QVBoxLayout, QWidget)
@@ -24,6 +28,7 @@ from lumina.media.item import CAMERA, IMAGE, NDI, VIDEO
 from lumina.ui import theme
 from lumina.ui.icons import icon
 from lumina.ui.library_panel import media_ids_from_mime
+from lumina.ui.library_panel import live_label
 from lumina.ui.widgets import PositionBar, Toolbar, ValueSlider, tool_button, ui_clock
 
 CLIP_MIME = "application/x-lumina-clip"
@@ -207,6 +212,7 @@ class GridCanvas(QWidget):
         self._hover: tuple[int, int] | None = None
         self._drop: tuple[int, int] | None = None
         self._press: tuple[QPoint, str, int] | None = None
+        self._release_clears: tuple[str, int] | None = None
 
     # geometry ----------------------------------------------------------------
     def rows(self) -> list[Layer]:
@@ -292,7 +298,7 @@ class GridCanvas(QWidget):
             p.drawImage(thumb, img, src)
         elif item is not None:
             p.setPen(QColor(theme.TEXT_FAINT))
-            p.drawText(thumb, Qt.AlignmentFlag.AlignCenter, "live" if item.is_live else "…")
+            p.drawText(thumb, Qt.AlignmentFlag.AlignCenter, live_label(item) if item.is_live else "…")
         if item is None or not item.ok:
             p.fillRect(thumb, QColor(229, 72, 77, 70))
         # badges
@@ -307,7 +313,7 @@ class GridCanvas(QWidget):
         p.drawRoundedRect(br, 2, 2)
         p.setPen(QColor(color))
         p.drawText(br, Qt.AlignmentFlag.AlignCenter, badge)
-        n_fx = sum(1 for e in clip.effects if e.enabled)
+        n_fx = sum(1 for e in clip.effects + clip.mix_fx.effects if e.enabled)
         if n_fx:
             fr = QRect(thumb.right() - 30, thumb.y() + 3, 28, 12)
             p.setPen(Qt.PenStyle.NoPen)
@@ -360,6 +366,7 @@ class GridCanvas(QWidget):
             start, layer_uid, col = self._press
             if (e.position().toPoint() - start).manhattanLength() > 8:
                 self._press = None
+                self._release_clears = None
                 self._start_drag(layer_uid, col)
 
     def leaveEvent(self, _):
@@ -378,14 +385,25 @@ class GridCanvas(QWidget):
             clip = layer.clip_at(col)
             if clip is not None:
                 self._press = (e.position().toPoint(), layer.uid, col)
+                self._release_clears = None
                 if not e.modifiers() & Qt.KeyboardModifier.ControlModifier:
-                    layer.trigger(col)
+                    if layer.active_column == col:
+                        # clicking the running clip again stops it (on release, so dragging still works)
+                        self._release_clears = (layer.uid, col)
+                    else:
+                        layer.trigger(col)
         elif e.button() == Qt.MouseButton.RightButton:
             deck.select_clip(layer.uid, col)
             self.panel.cell_menu(layer, col, e.globalPosition().toPoint())
         self.update()
 
     def mouseReleaseEvent(self, e):
+        pending, self._release_clears = self._release_clears, None
+        if pending is not None and self._press is not None and e.button() == Qt.MouseButton.LeftButton:
+            layer = self.panel.session.layers.get(pending[0])
+            if layer is not None and layer.active_column == pending[1]:
+                layer.clear()
+                self.update()
         self._press = None
 
     def mouseDoubleClickEvent(self, e):
@@ -552,7 +570,15 @@ class ClipGridPanel(QWidget):
         self.cell_w = 120
         self.cell_h = MIN_CELL_H
         self._headers: dict[str, LayerHeader] = {}
-        self._previews: dict[str, tuple[int, object]] = {}   # clip uid -> (frame serial, QImage)
+        # Still per clip, grabbed from its source shortly after each start (no live video in the grid).
+        self._snapshots: dict[str, QImage] = {}
+        self._snap_pending: dict[str, float] = {}   # clip uid -> launch time
+        self._fx_thumbs: dict[str, tuple[tuple, QImage]] = {}  # clip uid -> (key, effect thumbnail)
+        self._fx_pending: dict[str, None] = {}     # ordered set of clip uids to (re)render
+        self._fx_timer = QTimer(self)
+        self._fx_timer.setSingleShot(True)
+        self._fx_timer.setInterval(120)            # debounce while sliders are dragged
+        self._fx_timer.timeout.connect(self._render_fx_thumbnails)
         self._clipboard: dict | None = None
         self._tick = 0
         deck = self.session.layers
@@ -628,7 +654,7 @@ class ClipGridPanel(QWidget):
         corner.setObjectName("dim")
         corner.setFixedWidth(HEADER_W + 2)
         self.hint = QLabel("Drop media from the library onto a cell to create clips.\n"
-                           "Click a clip to launch it, click a column header to launch the column.")
+                           "Click a clip to launch it (click it again to stop it), click a column header to launch the column.")
         self.hint.setObjectName("dim")
         self.hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
@@ -662,15 +688,13 @@ class ClipGridPanel(QWidget):
         deck.grid_changed.connect(self.colhead.update)
         deck.grid_changed.connect(self._update_hint)
         deck.settings_changed.connect(self._sync_settings)
-        deck.layer_added.connect(lambda l: (l.clips_changed.connect(self.canvas.update),
-                                            l.active_changed.connect(self.canvas.update)))
+        deck.layer_added.connect(self._watch_layer)
         self.session.crossfader.changed.connect(lambda _: (self.canvas.update(), self.colhead.update()))
         services.thumbnails.thumbnails_ready.connect(lambda _: self.canvas.update())
         self.session.media.item_removed.connect(lambda _: self.canvas.update())
         for layer in deck:
-            layer.clips_changed.connect(self.canvas.update)
-            layer.active_changed.connect(self.canvas.update)
-        ui_clock().tick.connect(self._on_timer)          # live previews ~8 Hz, in step with the views
+            self._watch_layer(layer)
+        ui_clock().tick.connect(self._on_timer)          # snapshots + position bars, no grid repaints
         self._rebuild()
         self._sync_settings()
 
@@ -734,60 +758,140 @@ class ClipGridPanel(QWidget):
             self.session.layers.move(cur.uid, self.session.layers.index_of(cur.uid) + delta)
 
     # --- previews -------------------------------------------------------------
+    def _watch_layer(self, layer: Layer) -> None:
+        layer.clips_changed.connect(self.canvas.update)
+        layer.active_changed.connect(self.canvas.update)
+        layer.clip_launched.connect(self._on_clip_launched)
+
     def clip_image(self, clip: Clip):
-        """Live preview for running clips, else the media thumbnail."""
-        src = self.services.playback.source_for_clip(clip.uid)
-        if src is not None:
-            frame = src.last_frame()
-            if frame is not None:
-                cached = self._previews.get(clip.uid)
-                if cached is not None and cached[0] == frame.serial:
-                    return cached[1]
-                if cached is not None and self._tick % 2:     # ~4 fps refresh is plenty
-                    return cached[1]
-                img = frame_to_qimage(frame, max(96, self.cell_w))
-                if img is not None:
-                    self._previews[clip.uid] = (frame.serial, img)
-                    return img
-        cached = self._previews.get(clip.uid)
-        if cached is not None:
-            return cached[1]
+        """Still image of a cell: effect thumbnail for clips with effects, else the snapshot taken at the
+        clip's last start, else the media thumbnail. Never live video (cheap: repaints only on change)."""
+        if any(e.enabled and e.definition is not None for e in clip.effects + clip.mix_fx.effects):
+            img = self._fx_thumbnail(clip)
+            if img is not None:
+                return img
+        return self._base_image(clip)
+
+    def _base_image(self, clip: Clip) -> QImage | None:
+        snap = self._snapshots.get(clip.uid)
+        if snap is not None:
+            return snap
         item = self.session.media.get(clip.media_id)
-        if item is None:
+        if item is None or item.is_live:
             return None
         frames = self.services.thumbnails.frames(item.uid)
         return frames[0] if frames else None
+
+    # --- snapshots ----------------------------------------------------------------
+    SNAP_DELAY = 0.35        # s after launch: skip the (possibly stale) first frame of a restarted source
+    SNAP_TIMEOUT = 6.0
+
+    def _on_clip_launched(self, clip_uid: str) -> None:
+        self._snap_pending[clip_uid] = time.perf_counter()
+
+    def _take_snapshots(self) -> None:
+        now = time.perf_counter()
+        deck = self.session.layers
+        for uid, t0 in list(self._snap_pending.items()):
+            if now - t0 < self.SNAP_DELAY:
+                continue
+            found = deck.find_clip(uid)
+            src = self.services.playback.source_for_clip(uid) if found is not None else None
+            frame = src.last_frame() if src is not None else None
+            if frame is None:
+                if found is None or now - t0 > self.SNAP_TIMEOUT:
+                    self._snap_pending.pop(uid, None)
+                continue
+            self._snap_pending.pop(uid, None)
+            img = frame_to_qimage(frame, 640)
+            if img is None:
+                continue
+            self._snapshots[uid] = img
+            clip = found[0].clips[found[1]]
+            item = self.session.media.get(clip.media_id)
+            if item is not None and item.is_live and (item.width, item.height) != (frame.width, frame.height):
+                self.session.media.update_item(item.uid, width=frame.width, height=frame.height)
+            self.canvas.update()
+
+    # --- effect thumbnails ------------------------------------------------------
+    @staticmethod
+    def _fx_signature(clip: Clip) -> tuple:
+        return tuple((e.effect_id, tuple((k, repr(v)) for k, v in sorted(e.values.items())))
+                     for e in clip.effects + clip.mix_fx.effects if e.enabled and e.definition is not None)
+
+    def _fx_base(self, clip: Clip) -> QImage | None:
+        """Still image the effect thumbnail is rendered from (snapshot of the last start or library thumb)."""
+        return self._base_image(clip)
+
+    def _fx_key(self, clip: Clip, base: QImage) -> tuple:
+        return base.cacheKey(), self._fx_signature(clip), self.cell_w
+
+    def _fx_thumbnail(self, clip: Clip) -> QImage | None:
+        base = self._fx_base(clip)
+        if base is None or base.isNull():
+            return None
+        cached = self._fx_thumbs.get(clip.uid)
+        if cached is not None and cached[0] == self._fx_key(clip, base):
+            return cached[1]
+        if clip.uid not in self._fx_pending:
+            self._fx_pending[clip.uid] = None
+            if not self._fx_timer.isActive():
+                self._fx_timer.start()
+        return cached[1] if cached is not None else None
+
+    def _render_fx_thumbnails(self, budget: int = 4) -> None:
+        engine = self.services.engine
+        deck = self.session.layers
+        done = 0
+        while self._fx_pending and done < budget:
+            uid = next(iter(self._fx_pending))
+            self._fx_pending.pop(uid)
+            found = deck.find_clip(uid)
+            if found is None:
+                continue
+            clip = found[0].clips[found[1]]
+            base = self._fx_base(clip)
+            if base is None or base.isNull():
+                continue
+            key = self._fx_key(clip, base)
+            cached = self._fx_thumbs.get(uid)
+            if cached is not None and cached[0] == key:
+                continue
+            item = self.session.media.get(clip.media_id)
+            ws = (item.width, item.height) if item is not None and item.width > 0 and item.height > 0 \
+                else (base.width(), base.height())
+            ow = int(max(96, self.cell_w) * max(1.0, self.devicePixelRatioF()))
+            oh = max(1, int(ow * ws[1] / max(ws[0], 1)))
+            img = base.convertToFormat(QImage.Format.Format_RGBA8888)
+            w, h = img.width(), img.height()
+            arr = np.frombuffer(img.constBits(), np.uint8, count=img.sizeInBytes()).reshape(h, img.bytesPerLine())
+            arr = np.ascontiguousarray(arr[:, :w * 4].reshape(h, w, 4))
+            # the clip's own chain, then its mix effects (approximates the look it switches on)
+            out = engine.render_effect_thumbnail(arr, list(clip.effects) + list(clip.mix_fx.effects), ws, (ow, oh))
+            done += 1
+            if out is None:
+                continue
+            qimg = QImage(out.data, ow, oh, ow * 4, QImage.Format.Format_RGBA8888).copy()
+            self._fx_thumbs[uid] = (key, qimg)
+        if self._fx_pending:
+            self._fx_timer.start()
+        if done:
+            self.canvas.update()
 
     def _on_timer(self, n=0):
         if n % 4:
             return
         self._tick += 1
+        if self._snap_pending:
+            self._take_snapshots()
         if self.isVisible():
-            self.canvas.update()
             for h in self._headers.values():
                 h.update_position()
-        if self._tick % 8 == 0:
-            self._update_live_thumbnails()
+        if self._tick % 16 == 0:
             alive = {c.uid for _, _, c in self.session.layers.all_clips()}
-            for uid in [u for u in self._previews if u not in alive]:
-                self._previews.pop(uid)
-
-    def _update_live_thumbnails(self):
-        """Library thumbnails of running cameras / NDI streams."""
-        from lumina.inputs.live import HUB
-        for key in HUB.running():
-            cap = HUB.capture(key)
-            frame = cap.latest() if cap else None
-            if frame is None:
-                continue
-            kind, device = key.split(":", 1)
-            item = self.session.media.find_live(kind, device)
-            if item is not None:
-                img = frame_to_qimage(frame, 192)
-                if img is not None:
-                    self.services.thumbnails.set_live(item.uid, img)
-                    if (item.width, item.height) != (frame.width, frame.height):
-                        self.session.media.update_item(item.uid, width=frame.width, height=frame.height)
+            for cache in (self._fx_thumbs, self._snapshots):
+                for uid in [u for u in cache if u not in alive]:
+                    cache.pop(uid)
 
     # --- clip operations ----------------------------------------------------------
     def cell_menu(self, layer: Layer, col: int, global_pos):

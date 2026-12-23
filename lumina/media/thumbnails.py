@@ -1,7 +1,7 @@
 """Background thumbnail generation.
 
-Videos get several frames spread over their duration so the library can show
-animated previews. Animated images (GIF/WebP) get their first frames.
+One still per item: videos a frame from 10 % into the clip, images (also animated
+GIF/WebP) their first frame. The UI shows no animated previews (saves decoding).
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from lumina.media.item import MediaItem
 log = logging.getLogger(__name__)
 
 THUMB_SIZE = QSize(192, 108)
-VIDEO_THUMB_FRAMES = 8
+VIDEO_THUMB_FRAMES = 1     # one still per video (no animated previews: less decoding and memory)
 
 
 def _fit_size(w: int, h: int, box: QSize) -> tuple[int, int]:
@@ -40,7 +40,9 @@ def video_thumbnails(path: str, count: int = VIDEO_THUMB_FRAMES, box: QSize = TH
             duration = float(stream.duration * stream.time_base)
         elif container.duration:
             duration = container.duration / 1_000_000
-        times = [duration * (i + 0.5) / count for i in range(count)] if duration > 0 else [0.0]
+        # a single still comes from 10 % in (skips black fade-ins); several are spread evenly
+        times = ([duration * 0.1] if count == 1 else [duration * (i + 0.5) / count for i in range(count)]) \
+            if duration > 0 else [0.0]
         for t in times:
             try:
                 if t > 0:
@@ -60,7 +62,7 @@ def video_thumbnails(path: str, count: int = VIDEO_THUMB_FRAMES, box: QSize = TH
     return images
 
 
-def image_thumbnails(path: str, max_frames: int = 12, box: QSize = THUMB_SIZE) -> list[QImage]:
+def image_thumbnails(path: str, max_frames: int = 1, box: QSize = THUMB_SIZE) -> list[QImage]:
     reader = QImageReader(path)
     reader.setAutoTransform(True)
     images = []

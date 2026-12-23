@@ -6,3 +6,4 @@ dist/
 smoke_output/
 .pytest_cache/
 *.lumina.bak
+tools/gopro_probe.log

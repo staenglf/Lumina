@@ -44,6 +44,19 @@ Write-Host "Rendering icon..." -ForegroundColor Cyan
 & $py tools\make_icon.py
 if ($LASTEXITCODE -ne 0) { throw "icon generation failed" }
 
+# PyInstaller deletes dist\Lumina completely: never lose user files stored next to the EXE.
+if (Get-Process -Name Lumina -ErrorAction SilentlyContinue) {
+    throw "Lumina.exe is running - close it before building (the dist folder is replaced)"
+}
+if (Test-Path dist\Lumina) {
+    $userFiles = Get-ChildItem dist\Lumina -Recurse -File -Include *.lumina, *.lmfx, *.cube, *.mp4, *.mov |
+        Where-Object { $_.FullName -notlike "*\_internal\*" }
+    if ($userFiles) {
+        $list = ($userFiles | ForEach-Object { "  " + $_.FullName }) -join "`n"
+        throw "dist\Lumina contains user files that the build would delete:`n$list`nMove them elsewhere first."
+    }
+}
+
 Write-Host "Running PyInstaller..." -ForegroundColor Cyan
 & $py -m PyInstaller lumina.spec --noconfirm --clean
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed" }

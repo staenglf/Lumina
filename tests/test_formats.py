@@ -38,5 +38,7 @@ def test_format(name, testmedia, qapp):
 
 def test_thumbnails(testmedia, qapp):
     from lumina.media.thumbnails import image_thumbnails, video_thumbnails
-    assert len(video_thumbnails(str(testmedia / "clip.mkv"))) >= 4
-    assert len(image_thumbnails(str(testmedia / "animated.gif"))) > 1
+    assert len(video_thumbnails(str(testmedia / "clip.mkv"))) == 1          # one still per video
+    assert len(video_thumbnails(str(testmedia / "clip.mkv"), count=4)) >= 4
+    assert len(image_thumbnails(str(testmedia / "animated.gif"))) == 1
+    assert len(image_thumbnails(str(testmedia / "animated.gif"), max_frames=12)) > 1

@@ -79,7 +79,13 @@ HUB.register_kind("mycap", MyCapture)     # MediaItem(kind="mycap", path=<device
 ## 4. Blend Modes, Transitions, Crossfader
 
 * Blend Mode pro Layer (Layer-Kopf) und optional pro Clip (Override im Inspector):
-  Normal, Add, Multiply, Screen, Overlay, Difference, Lighten, Darken.
+  Normal, Add, Multiply, Screen, Overlay, Difference, Lighten, Darken, Negate (`1-|1-a-b|`), Exclusion.
+* **Composition Effects** (Inspector, Bereich *Composition effects*): eine eigene Effektkette auf dem fertigen
+  Mix aller Layer, vor Mapping/Output (`session.master_fx`, Projektabschnitt `master_effects`). Presets,
+  Modulation und MIDI/OSC-Learn funktionieren wie bei Clip-Effekten.
+* **Mix effects (while playing)** pro Clip (`clip.mix_fx`, im Projekt `mix_effects`): wirken wie
+  Composition-Effekte, aber nur solange der Clip der aktive Clip seines (sichtbaren) Layers ist. Damit
+  schaltet sich z. B. der Farbverlauf eines Mehr-Layer-Looks mit der Spalte an und aus.
 * **Transitions** beim Clip-Wechsel: Cut, Crossfade, Fade to Black, Fade to White, Dissolve; Dauer global
   (Toolbar im Grid) oder pro Layer (Kontextmenü *Transition*). Beide Clips laufen während der Überblendung
   weiter; die Mischung passiert im Layer-Shader (`LAYER_FS`) in einem Pass.
@@ -169,18 +175,20 @@ Rechtsklick auf einen Regler → *Copy OSC command* liefert z. B. `/lumina/param
 
 ## 8. Effekte
 
-47 GPU-Effekte, beliebig verkettbar, jeder Parameter modulierbar und MIDI/OSC-steuerbar, Presets wie bisher:
+49 GPU-Effekte, beliebig verkettbar, jeder Parameter modulierbar und MIDI/OSC-steuerbar, Presets wie bisher.
+Mitgelieferte Presets (`lumina/effects/factory_presets.py`): die RazziaCam-Looks aus TouchDesigner
+(A = zwei Layer + Composition-Preset, B Comic, C Ghost).
 
 | Kategorie | Effekte |
 |---|---|
-| Color | Brightness, Contrast, Saturation, Hue Rotate (auch kontinuierlich, °/s), Gamma, RGB Adjust, Invert RGB (pro Kanal), Grayscale, Colorize, Levels, Exposure, Heat / Thermal, LUT (`.cube`) |
+| Color | Brightness, Contrast, Saturation, Hue Rotate (auch kontinuierlich, °/s), Gamma, RGB Adjust, Invert RGB (pro Kanal), Grayscale, Colorize, Levels, Exposure, Heat / Thermal, LUT (`.cube`), Gradient Map (2–5 Stopps, Luma oder RGB getrennt) |
 | Key & Mask | Chroma Key, Auto Mask (Luma), Mask / Crop |
-| Stylize | Pixelate, Posterize, Edge Detection, Threshold, LoRez, PointGrid, Dots, PolkaDot |
-| Time | Trails (Feedback), Delay RGB (Zeitversatz pro Kanal), Strobe |
+| Stylize | Pixelate, Posterize, Edge Detection (Farbe, Breite, *Draw on Image*), Threshold, LoRez, PointGrid, Dots, PolkaDot |
+| Time | Trails (Feedback mit Drift/Zoom/Rotate/Blur), Delay RGB (Zeitversatz pro Kanal), Strobe |
 | Glitch | Shift RGB, Shift Glitch |
-| Distort | Displace, Distortion, Wave Warp, Goo, Twisted, Wave (Plugin-Beispiel) |
+| Distort | Displace (X/Y-Gewichtung), Distortion, Wave Warp, Goo, Twisted, Wave (Plugin-Beispiel) |
 | Geometry | Mirror, Kaleidoscope, Tile, Slide, Tunnel, Stingy Sphere, Transform |
-| Sonstige | Blur, Sharpen, Noise, RGB Split, Vignette |
+| Sonstige | Blur, Sharpen, Noise, Noise Bands, RGB Split, Vignette |
 
 **Strobe-Sicherheit**: Standard ist ein ruhiger Strobe (1/2 Beat, 80 % Stärke). Über 3 Hz zeigt die Effektkarte
 eine Warnung (Fotosensitivität); *Edit → Strobe Safety Limit…* begrenzt die maximale Frequenz global
@@ -204,7 +212,7 @@ EffectDefinition(
 ```
 
 Globale Uniforms in jedem Effekt: `u_time`, `u_beat`, `u_bpm`, `u_audio` (vec4 bass/mid/high/volume),
-`u_rand`, `u_resolution`, `u_texel`. Datei-Parameter (`FileParam`, Kind `FILE`) werden über Ressourcen-Loader in Texturen
+`u_rand`, `u_resolution`, `u_texel`, `u_rate` (Bildlänge relativ zu 60 fps, z. B. 2.0 bei 30 fps: Feedback-Effekte skalieren ihre Schritte pro Bild damit). Datei-Parameter (`FileParam`, Kind `FILE`) werden über Ressourcen-Loader in Texturen
 umgewandelt (`cube_lut`: 3D-LUT als 2D-Streifen, Breite N·N, Höhe N, `x = r + b·N`, `y = g`).
 Helfer in `effects/builtin_more.py`: `WRAP_GLSL` (`sample_wrap` mit Clamp/Transparent/Repeat/Mirror,
 `aspect()`, `rot2()`), `NOISE_GLSL`.

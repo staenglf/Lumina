@@ -62,7 +62,8 @@
    fortschreiben, pro benötigtem Clip `source.current_frame()` → bei neuem Frame Kopie in einen gemappten PBO
    (alle Clips gesammelt) → Textur-Upload → Convert-Pass → Effekt-Passes (mit Feedback/History) → Clip-Textur.
 3. Layer-Pass: aktiver Clip (und während Transition/Crossfader der zweite) mit Fit + Transform in den
-   Layer-Canvas; danach Composite-Pass je sichtbarem Layer (Opacity, Blend Mode).
+   Layer-Canvas; danach Composite-Pass je sichtbarem Layer (Opacity, Blend Mode), dann die
+   Composition-Effektkette (`session.master_fx`) auf dem Mix.
 4. Output-Pass: pro Fläche Stencil-Maske + Surface-Shader; ohne Mapping die Komposition (Fit).
 5. FrameTaps (NDI, Recording) lesen asynchron zurück; Fence → Views/Output-Fenster zeichnen die Texturen;
    `frame_rendered` treibt die UI-Uhr.

@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import time
 
-from PySide6.QtCore import QObject, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, QRectF, QSettings, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QMouseEvent, QPainter, QWheelEvent
-from PySide6.QtWidgets import (QColorDialog, QDoubleSpinBox, QFrame, QHBoxLayout, QInputDialog, QLabel, QMenu,
-                               QPushButton, QSizePolicy, QToolButton, QWidget)
+from PySide6.QtWidgets import (QColorDialog, QDoubleSpinBox, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
+                               QMenu, QPushButton, QSizePolicy, QToolButton, QVBoxLayout, QWidget)
 
 from lumina.ui import theme
 from lumina.ui.icons import icon
@@ -71,8 +71,9 @@ def ui_clock() -> UiClock:
 class ValueSlider(QWidget):
     """Compact horizontal slider with label and value printed inside the bar.
 
-    Click/drag sets the value, Shift = fine adjustment, wheel steps,
-    double-click resets to the default.
+    Click/drag sets the value, Shift = fine adjustment, wheel steps, double-click opens an
+    inline field to type the exact value (Enter = apply, Esc = cancel). Reset to default is in
+    the right-click menu.
     """
 
     valueChanged = Signal(float)
@@ -98,6 +99,8 @@ class ValueSlider(QWidget):
         self._value = float(value)
         self._drag_x: float | None = None
         self._drag_value = 0.0
+        self._press_value = self._value
+        self._editor: QLineEdit | None = None
         self.address: str | None = None
         self.setMinimumHeight(20)
         self.setMinimumWidth(60)
@@ -174,6 +177,7 @@ class ValueSlider(QWidget):
 
     def mousePressEvent(self, e: QMouseEvent):
         if e.button() == Qt.MouseButton.LeftButton:
+            self._press_value = self._value
             self.editingStarted.emit()
             self._drag_x = e.position().x()
             if e.modifiers() & Qt.KeyboardModifier.ShiftModifier:
@@ -200,8 +204,69 @@ class ValueSlider(QWidget):
             self.editingFinished.emit()
 
     def mouseDoubleClickEvent(self, e: QMouseEvent):
-        self.setValue(self.default, emit=True)
+        if e.button() != Qt.MouseButton.LeftButton:
+            return
+        # the first click of the double click jumped to the cursor: undo that, then type the value
+        if self._value != self._press_value:
+            self.setValue(self._press_value, emit=True)
+        self._drag_x = None
+        self.start_inline_edit()
+
+    def _format_shown(self) -> str:
+        shown = self._value * self.display_scale
+        return f"{shown:.{max(self.decimals, 0)}f}"
+
+    def start_inline_edit(self) -> QLineEdit:
+        """Show a text field over the slider to type an exact value."""
+        if self._editor is not None:
+            return self._editor
+        ed = QLineEdit(self)
+        ed.setText(self._format_shown())
+        ed.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        ed.setGeometry(self.rect())
+        ed.setStyleSheet(f"QLineEdit {{ background: {theme.BG0}; border: 1px solid {theme.ACCENT}; "
+                         f"border-radius: 3px; padding: 0 4px; }}")
+        ed.selectAll()
+        ed.returnPressed.connect(lambda: self._finish_inline_edit(True))
+        ed.editingFinished.connect(lambda: self._finish_inline_edit(True))
+        ed.installEventFilter(self)
+        self._editor = ed
+        ed.show()
+        ed.setFocus(Qt.FocusReason.MouseFocusReason)
+        return ed
+
+    def _finish_inline_edit(self, apply: bool) -> None:
+        ed = self._editor
+        if ed is None:
+            return
+        self._editor = None
+        text = ed.text().strip().replace(",", ".")
+        ed.removeEventFilter(self)
+        ed.hide()
+        ed.deleteLater()
+        if not apply:
+            return
+        for token in (self.suffix.strip(), "%", "°", "px", "×", "s"):
+            if token and text.endswith(token):
+                text = text[: -len(token)].strip()
+        try:
+            shown = float(text)
+        except ValueError:
+            return
+        self.editingStarted.emit()
+        self.setValue(shown / self.display_scale if self.display_scale else shown, emit=True)
         self.editingFinished.emit()
+
+    def eventFilter(self, obj, event):
+        if obj is self._editor and event.type() == event.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
+            self._finish_inline_edit(False)
+            return True
+        return super().eventFilter(obj, event)
+
+    def resizeEvent(self, e):
+        if self._editor is not None:
+            self._editor.setGeometry(self.rect())
+        super().resizeEvent(e)
 
     def wheelEvent(self, e: QWheelEvent):
         steps = e.angleDelta().y() / 120
@@ -361,6 +426,66 @@ def section_label(text: str) -> QLabel:
     lbl = QLabel(text.upper())
     lbl.setObjectName("section")
     return lbl
+
+
+class CollapsibleSection(QWidget):
+    """Section header with an arrow that folds its content away. The expanded state is remembered
+    per `key` (QSettings), so the inspector keeps the user's layout between sessions."""
+
+    toggled = Signal(bool)
+
+    def __init__(self, title: str, key: str = "", expanded: bool = True, parent=None):
+        super().__init__(parent)
+        self.key = key
+        if key:
+            stored = QSettings().value(f"ui/sections/{key}")
+            if stored is not None:
+                expanded = str(stored).lower() in ("true", "1")
+        self.header = QToolButton()
+        self.header.setText(title.upper())
+        self.header.setCheckable(True)
+        self.header.setChecked(expanded)
+        self.header.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.header.setArrowType(Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow)
+        self.header.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.header.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.header.setStyleSheet(
+            f"QToolButton {{ border: none; background: transparent; color: {theme.TEXT_DIM}; font-size: 8pt; "
+            f"font-weight: 600; letter-spacing: 1px; text-align: left; padding: 2px 0; }} "
+            f"QToolButton:hover {{ color: {theme.TEXT}; }} "
+            f"QToolButton:checked {{ background: transparent; color: {theme.TEXT_DIM}; border: none; }}")
+        self.header.toggled.connect(self.set_expanded)
+        self.body = QWidget()
+        self.body_layout = QVBoxLayout(self.body)
+        self.body_layout.setContentsMargins(0, 2, 0, 0)
+        self.body_layout.setSpacing(6)
+        self.body.setVisible(expanded)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(2)
+        lay.addWidget(self.header)
+        lay.addWidget(hline())
+        lay.addWidget(self.body)
+
+    def is_expanded(self) -> bool:
+        return self.header.isChecked()
+
+    def set_expanded(self, expanded: bool) -> None:
+        if self.header.isChecked() != expanded:
+            self.header.setChecked(expanded)     # re-enters via toggled
+            return
+        self.header.setArrowType(Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow)
+        self.body.setVisible(expanded)
+        if self.key:
+            QSettings().setValue(f"ui/sections/{self.key}", expanded)
+        self.toggled.emit(expanded)
+
+    def add_widget(self, w: QWidget, stretch: int = 0) -> QWidget:
+        self.body_layout.addWidget(w, stretch)
+        return w
+
+    def add_layout(self, layout) -> None:
+        self.body_layout.addLayout(layout)
 
 
 def hline() -> QFrame:

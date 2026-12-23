@@ -8,6 +8,7 @@ Pipeline per tick (all on the GPU, one shared OpenGL context):
     for each layer:  layer canvas (composition sized, transparent)
         = clip A [+ clip B] with transform, clip opacity and transition / crossfader mix
     composition = blend(layer canvases bottom->top, layer opacity, blend mode)
+                  -> composition effects (master chain + mix effects of active clips)
     output      = mapping surfaces (stencil-masked polygons, per-pixel homography)
                   or the composition fitted to the output when mapping is off
     taps        = asynchronous PBO readbacks for recording / NDI
@@ -30,6 +31,7 @@ import numpy as np
 from PySide6.QtCore import QObject, QTimer, Qt, Signal
 from PySide6.QtGui import QOffscreenSurface, QOpenGLContext
 
+from lumina.core.performance import REFERENCE_FPS
 from lumina.clips.transform import TRANSFORM_SPECS, inverse_uv_matrix
 from lumina.core.enums import blend_index, fit_scale
 from lumina.core.params import FILE, FloatParam
@@ -319,6 +321,7 @@ class RenderEngine(QObject):
         self._layer_opacity: dict[str, float] = {}
         self._preview = _SourceGPU()
         self._comp: PingPong | None = None
+        self._master_fx: dict[str, _FxState] = {}   # composition effects state
         self._out: PingPong | None = None
         self._effect_programs: dict[str, Program | None] = {}
         self._resources: dict[tuple[str, str], tuple] = {}
@@ -415,6 +418,9 @@ class RenderEngine(QObject):
         for tg in self._tap_gpu.values():
             tg.delete()
         self._preview.delete()
+        for st in self._master_fx.values():
+            st.delete()
+        self._master_fx.clear()
         for pp in (self._comp, self._out):
             if pp:
                 pp.delete()
@@ -428,6 +434,16 @@ class RenderEngine(QObject):
 
     def set_fps_limit(self, fps: float) -> None:
         self._period = 1.0 / max(1.0, fps)
+
+    @property
+    def fps_limit(self) -> float:
+        return 1.0 / self._period
+
+    @property
+    def frame_rate_factor(self) -> float:
+        """Length of one rendered frame in 1/60 s units: frame-based effects scale their per-frame steps
+        by it so they look the same at every render rate."""
+        return self._period * REFERENCE_FPS
 
     @property
     def time(self) -> float:
@@ -617,7 +633,13 @@ class RenderEngine(QObject):
         pp.swap()
 
         # 2) effect chain
-        ctx = self.fx_ctx
+        self._apply_effects(pp, effects, gpu.fx, self.fx_ctx)
+        gpu.result = pp.front.texture
+
+    def _apply_effects(self, pp: PingPong, effects, fx_states: dict, ctx: dict) -> None:
+        """Run an effect chain on pp.front (ping-pong). fx_states keeps feedback / history state per
+        effect uid and is pruned to the effects of this chain."""
+        w, h = pp.width, pp.height
         alive = set()
         for inst in effects:
             defn = inst.definition
@@ -631,9 +653,9 @@ class RenderEngine(QObject):
             state = None
             if defn.feedback or defn.history:
                 alive.add(inst.uid)
-                state = gpu.fx.get(inst.uid)
+                state = fx_states.get(inst.uid)
                 if state is None:
-                    state = gpu.fx[inst.uid] = _FxState()
+                    state = fx_states[inst.uid] = _FxState()
             eprog.use()
             eprog.set_int("u_flip", 0)
             eprog.set_int("u_tex", 0)
@@ -646,6 +668,7 @@ class RenderEngine(QObject):
             eprog.set_vec4("u_audio", audio.get("bass", 0.0), audio.get("mid", 0.0), audio.get("high", 0.0),
                            audio.get("volume", 0.0))
             eprog.set_float("u_rand", ctx.get("rand", 0.0))
+            eprog.set_float("u_rate", ctx.get("rate", 1.0))
             unit = 8
             for spec in defn.params:
                 value = values.get(spec.name, spec.default)
@@ -688,9 +711,8 @@ class RenderEngine(QObject):
                 pp.swap()
             if state is not None and defn.feedback:
                 _blit(pp.front, state.feedback)
-        for uid in [u for u in gpu.fx if u not in alive]:
-            gpu.fx.pop(uid).delete()
-        gpu.result = pp.front.texture
+        for uid in [u for u in fx_states if u not in alive]:
+            fx_states.pop(uid).delete()
 
     def _push_history(self, state: _FxState, src: Framebuffer, length: int) -> None:
         if state.ring and (state.ring[0].width, state.ring[0].height) != (src.width, src.height):
@@ -721,7 +743,7 @@ class RenderEngine(QObject):
             self._frame += 1
             mctx = self.modulation.update(now) if self.modulation is not None else {
                 "beat": self.session.clock.beat(now), "bpm": self.session.clock.bpm, "audio": {}}
-            self.fx_ctx = {"t": now - self._t0, "dt": dt, "beat": mctx["beat"], "bpm": mctx["bpm"],
+            self.fx_ctx = {"t": now - self._t0, "dt": dt, "rate": self.frame_rate_factor, "beat": mctx["beat"], "bpm": mctx["bpm"],
                            "audio": mctx.get("audio", {}), "frame": self._frame, "rand": random.random(),
                            "strobe_limit_hz": self.session.strobe_limit_hz}
             for layer in self.session.layers:
@@ -735,6 +757,7 @@ class RenderEngine(QObject):
             self._render_preview()
             self._render_layer_canvases(plans)
             self._render_composition()
+            self._render_master_effects()
             self._render_output()
             self._process_taps(now)
             GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, 0)
@@ -939,6 +962,82 @@ class RenderEngine(QObject):
             prog.set_int("u_mode", blend_index(self._layer_blend.get(uid, layer.blend_mode)))
             self._draw_quad()
             comp.swap()
+
+    def composition_effects(self) -> list:
+        """Effects applied to the finished mix: the composition (master) chain, then the mix effects of
+        every visible layer's active clip, bottom to top (a look follows its clip when columns switch)."""
+        master = getattr(self.session, "master_fx", None)
+        effects = list(master.effects) if master is not None else []
+        for layer in self.session.layers.layers:
+            clip = layer.active_clip
+            if layer.visible and layer.opacity > 0 and clip is not None and clip.mix_fx.effects:
+                effects.extend(clip.mix_fx.effects)
+        return effects
+
+    def _render_master_effects(self) -> None:
+        """Composition effects (master chain + mix effects of active clips) on the finished mix."""
+        effects = self.composition_effects()
+        if not any(e.enabled and e.definition is not None for e in effects):
+            for st in self._master_fx.values():
+                st.delete()
+            self._master_fx.clear()
+            return
+        self._apply_effects(self._comp, effects, self._master_fx, self.fx_ctx)
+
+    # --- effect thumbnails ---------------------------------------------------------
+    def render_effect_thumbnail(self, image: np.ndarray, effects, work_size: tuple[int, int],
+                                out_size: tuple[int, int]) -> np.ndarray | None:
+        """Process a still RGBA image (h, w, 4 uint8) with an effect chain and return the result as an
+        RGBA array of out_size. The chain runs at work_size (the clip's processing resolution) so
+        pixel-based parameters look like in the real output; the result is scaled down afterwards.
+        Time-based effects are frozen at t = 2 s. Used for the clip grid thumbnails."""
+        if self._ctx is None or not self._ctx.makeCurrent(self._surface):
+            return None
+        tex = pp = out = None
+        states: dict[str, _FxState] = {}
+        try:
+            ih, iw = image.shape[:2]
+            w, h = max(1, int(work_size[0])), max(1, int(work_size[1]))
+            k = min(1.0, MAX_LAYER_DIM / max(w, h))
+            w, h = max(1, int(w * k)), max(1, int(h * k))
+            ow, oh = max(1, int(out_size[0])), max(1, int(out_size[1]))
+            GL.glDisable(GL.GL_BLEND)
+            GL.glDisable(GL.GL_DEPTH_TEST)
+            GL.glDisable(GL.GL_STENCIL_TEST)
+            GL.glDisable(GL.GL_SCISSOR_TEST)
+            tex = Texture(iw, ih)
+            tex.upload(np.ascontiguousarray(image))
+            pp = PingPong(w, h)
+            pp.back.bind()
+            prog = self._convert
+            prog.use()
+            prog.set_int("u_flip", 0)
+            prog.set_int("u_mode", 0)
+            tex.bind(0)
+            prog.set_int("u_tex0", 0)
+            self._draw_quad()
+            pp.swap()
+            ctx = {"t": 2.0, "dt": 1 / 60, "beat": 0.0, "bpm": self.session.clock.bpm, "audio": {},
+                   "frame": 1, "rand": 0.5, "strobe_limit_hz": self.session.strobe_limit_hz}
+            self._apply_effects(pp, effects, states, ctx)
+            out = Framebuffer(ow, oh)
+            _blit(pp.front, out)
+            GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, out.id)
+            GL.glPixelStorei(GL.GL_PACK_ALIGNMENT, 1)
+            data = GL.glReadPixels(0, 0, ow, oh, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE)
+            GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, 0)
+            return np.frombuffer(data, np.uint8).reshape(oh, ow, 4).copy()
+        except Exception:  # noqa: BLE001 - a thumbnail must never break the UI
+            log.exception("Effect thumbnail failed")
+            return None
+        finally:
+            for st in states.values():
+                st.delete()
+            for obj in (tex, pp, out):
+                if obj is not None:
+                    obj.delete()
+            GL.glBindVertexArray(0)
+            self._ctx.doneCurrent()
 
     def _surface_source(self, source: str):
         if source == COMPOSITION:

@@ -10,6 +10,8 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
 
+from lumina.core.performance import DEFAULT_COMPOSITION_SIZE
+from lumina.effects.chain import EffectChain
 from lumina.effects.presets import PresetLibrary
 from lumina.layers.stack import LayerStack
 from lumina.mapping.model import MappingModel
@@ -36,6 +38,7 @@ class Session(QObject):
         self.mapping = MappingModel(self)
         self.output = OutputConfig(self)
         self.presets = PresetLibrary(preset_dir, self)
+        self.master_fx = EffectChain("Composition", self)   # effects on the finished mix
         self.crossfader = Crossfader(self)
         self.clock = BeatClock(parent=self)
         self.modulation = ModulationModel(self)
@@ -44,7 +47,7 @@ class Session(QObject):
         self.control = ControlModel(self)
         self.recording = RecordSettingsModel(self)
         self.strobe_limit_hz = 3.0     # photosensitivity safety: max flashes per second for Strobe
-        self.composition_size: tuple[int, int] = (1920, 1080)
+        self.composition_size: tuple[int, int] = DEFAULT_COMPOSITION_SIZE
         self.path: str | None = None
         self._modified = False
         self._loading = False
@@ -68,6 +71,8 @@ class Session(QObject):
         self.control.changed.connect(self._dirty)
         self.control.mappings_changed.connect(self._dirty)
         self.recording.changed.connect(self._dirty)
+        self.master_fx.effects_changed.connect(self._dirty)
+        self.master_fx.effect_value_changed.connect(self._dirty)
         self._watched_clips: set[str] = set()
 
     # --- dirty tracking ----------------------------------------------------
@@ -101,6 +106,8 @@ class Session(QObject):
                 self._watched_clips.add(clip.uid)
                 clip.changed.connect(self._dirty)
                 clip.effects_changed.connect(self._dirty)
+                clip.mix_fx.effects_changed.connect(self._dirty)
+                clip.mix_fx.effect_value_changed.connect(self._dirty)
                 clip.effect_value_changed.connect(self._dirty)
                 clip.destroyed.connect(lambda *_, u=clip.uid: self._watched_clips.discard(u))
         self._dirty()
@@ -139,8 +146,9 @@ class Session(QObject):
             self.audio_settings.load_dict({})
             self.control.clear()
             self.recording.load_dict({})
+            self.master_fx.clear()
             self.strobe_limit_hz = 3.0
-            self.composition_size = (1920, 1080)
+            self.composition_size = DEFAULT_COMPOSITION_SIZE
             self.composition_changed.emit()
             self.set_path(None)
         finally:

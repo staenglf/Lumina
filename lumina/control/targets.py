@@ -146,12 +146,19 @@ def _clip_target(session, parts) -> Target | None:
 
 def _fx_target(session, parts) -> Target | None:
     uid, pname = parts[1], parts[2]
+    chains = []
     for layer, col, clip in session.layers.all_clips():
+        chains.append((f"{layer.name}/{clip.display_name(session.media)}", clip))
+        chains.append((f"{layer.name}/{clip.display_name(session.media)} Mix FX", clip.mix_fx))
+    master = getattr(session, "master_fx", None)
+    if master is not None:
+        chains.append(("Composition FX", master))
+    for owner, clip in chains:
         inst = clip.effect(uid)
         if inst is None:
             continue
         address = ":".join(parts)
-        title = f"{layer.name}/{clip.display_name(session.media)}: {inst.name}"
+        title = f"{owner}: {inst.name}"
         if pname == "enabled":
             return Target(address, f"{title} On", BoolParam("enabled", "Enabled", True),
                           lambda: inst.enabled, lambda v: clip.set_effect_enabled(uid, bool(v)))

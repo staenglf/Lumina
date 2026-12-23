@@ -45,6 +45,8 @@ def _live_factory(item: MediaItem, **_) -> MediaSource:
         import lumina.inputs.camera  # noqa: F401  (registers the capture kind)
     elif item.kind == "ndi":
         import lumina.ndi.receiver  # noqa: F401
+    elif item.kind == "gopro":
+        import lumina.inputs.gopro  # noqa: F401
     return LiveSourceView(HUB, item.kind, item.device)
 
 
@@ -52,3 +54,4 @@ register_source_kind(VIDEO, _video_factory)
 register_source_kind(IMAGE, _image_factory)
 register_source_kind("camera", _live_factory)
 register_source_kind("ndi", _live_factory)
+register_source_kind("gopro", _live_factory)

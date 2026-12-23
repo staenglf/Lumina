@@ -1,4 +1,5 @@
-"""Clip inspector: source, transform, playback and the effect chain of the selected clip (+ presets).
+"""Clip inspector: source, transform, playback and the effect chain of the selected clip (+ presets),
+plus the composition (master) effect chain that runs on the finished mix.
 
 The inspector edits the clip selected in the clip grid (or the active clip of
 the selected layer). Effect parameter controls are generated from the effect's
@@ -22,7 +23,7 @@ from lumina.effects.base import EffectInstance, effects_by_category
 from lumina.effects.presets import PRESET_EXT
 from lumina.ui import theme
 from lumina.ui.icons import icon
-from lumina.ui.widgets import ColorButton, NumericSlider, ValueSlider, section_label, tool_button
+from lumina.ui.widgets import CollapsibleSection, ColorButton, NumericSlider, ValueSlider, tool_button
 
 STROBE_WARN_HZ = 3.0
 
@@ -204,6 +205,165 @@ class EffectCard(QFrame):
         self._check_warning()
 
 
+class EffectChainEditor(QWidget):
+    """Add-effect button, preset row and effect cards for one effect chain (a Clip or the
+    composition EffectChain). `set_target(None)` disables it."""
+
+    def __init__(self, session, noun: str = "clip", parent=None):
+        super().__init__(parent)
+        self.session = session
+        self.noun = noun
+        self.target = None
+        self._cards: dict[str, EffectCard] = {}
+
+        self.add_fx = QPushButton(icon("fx"), " Add Effect")
+        self.add_fx.setObjectName("primary")
+        self.add_fx.clicked.connect(self._show_add_menu)
+        self.presets = QComboBox()
+        self.presets.setToolTip("Effect presets")
+        self.presets.setMinimumWidth(70)
+        apply_btn = tool_button("import", f"Apply preset to {noun} (replaces effects)")
+        apply_btn.clicked.connect(self._apply_preset)
+        save_btn = tool_button("save", f"Save {noun} effects as preset")
+        save_btn.clicked.connect(self._save_preset)
+        more = tool_button("menu", "Preset file actions")
+        more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        pm = QMenu(more)
+        pm.addAction(f"Append preset to {noun}", lambda: self._apply_preset(append=True))
+        pm.addAction("Export preset…", self._export_preset)
+        pm.addAction("Import preset…", self._import_preset)
+        pm.addSeparator()
+        pm.addAction("Delete preset", self._delete_preset)
+        more.setMenu(pm)
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(4)
+        preset_row.addWidget(QLabel("Preset"))
+        preset_row.addWidget(self.presets, 1)
+        for b in (apply_btn, save_btn, more):
+            preset_row.addWidget(b)
+
+        self.cards_box = QWidget()
+        self.cards_layout = QVBoxLayout(self.cards_box)
+        self.cards_layout.setContentsMargins(0, 0, 0, 0)
+        self.cards_layout.setSpacing(6)
+        self.empty_hint = QLabel("No effects. Use “Add Effect” to build a chain;\n"
+                                 "effects are processed top to bottom.")
+        self.empty_hint.setObjectName("dim")
+        self.empty_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+        lay.addWidget(self.add_fx)
+        lay.addLayout(preset_row)
+        lay.addWidget(self.cards_box)
+        lay.addWidget(self.empty_hint)
+
+        session.presets.changed.connect(self._refresh_presets)
+        self._refresh_presets()
+        self.set_target(None)
+
+    def set_target(self, target) -> None:
+        if self.target is not None:
+            for sig, slot in ((self.target.effects_changed, self.rebuild),
+                              (self.target.effect_value_changed, self._on_value_changed)):
+                try:
+                    sig.disconnect(slot)
+                except (RuntimeError, TypeError):
+                    pass
+        self.target = target
+        if target is not None:
+            target.effects_changed.connect(self.rebuild)
+            target.effect_value_changed.connect(self._on_value_changed)
+        self.add_fx.setEnabled(target is not None)
+        self.presets.setEnabled(target is not None)
+        self.rebuild()
+
+    @property
+    def cards(self) -> dict[str, EffectCard]:
+        return self._cards
+
+    def rebuild(self):
+        for card in self._cards.values():
+            card.deleteLater()
+        self._cards.clear()
+        effects = self.target.effects if self.target is not None else []
+        for inst in effects:
+            card = EffectCard(self.target, inst)
+            self._cards[inst.uid] = card
+            self.cards_layout.addWidget(card)
+        self.empty_hint.setVisible(not effects)
+
+    def _on_value_changed(self, uid: str, name: str):
+        card = self._cards.get(uid)
+        if card is not None:
+            card.sync(name)
+
+    def _show_add_menu(self):
+        if self.target is None:
+            return
+        menu = QMenu(self)
+        for category, defs in sorted(effects_by_category().items()):
+            sub = menu.addMenu(category)
+            for d in sorted(defs, key=lambda d: d.name):
+                act = sub.addAction(d.name, lambda eid=d.id: self.target.add_effect(eid))
+                if d.description:
+                    act.setToolTip(d.description)
+            sub.setToolTipsVisible(True)
+        menu.exec(self.add_fx.mapToGlobal(self.add_fx.rect().bottomLeft()))
+
+    # --- presets ---------------------------------------------------------
+    def _refresh_presets(self):
+        current = self.presets.currentText()
+        self.presets.blockSignals(True)
+        self.presets.clear()
+        self.presets.addItems(self.session.presets.names())
+        if current:
+            self.presets.setCurrentText(current)
+        self.presets.blockSignals(False)
+
+    def _apply_preset(self, append: bool = False):
+        name = self.presets.currentText()
+        if not name or self.target is None:
+            return
+        insts = self.session.presets.instances(name)
+        self.target.set_effects((self.target.effects if append else []) + insts)
+
+    def _save_preset(self):
+        if self.target is None or not self.target.effects:
+            QMessageBox.information(self, "Save preset", f"The {self.noun} has no effects to save.")
+            return
+        name, ok = QInputDialog.getText(self, "Save effect preset", "Preset name:",
+                                        text=self.presets.currentText() or
+                                        f"{self.target.display_name(self.session.media)} FX")
+        if ok and name.strip():
+            self.session.presets.save(name.strip(), self.target.effects)
+            self.presets.setCurrentText(name.strip())
+
+    def _export_preset(self):
+        name = self.presets.currentText()
+        if not name:
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Export preset", f"{name}{PRESET_EXT}",
+                                              f"Lumina effect preset (*{PRESET_EXT})")
+        if path:
+            self.session.presets.export(name, path)
+
+    def _import_preset(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Import preset", "", f"Lumina effect preset (*{PRESET_EXT})")
+        if path:
+            try:
+                name = self.session.presets.import_file(path)
+                self.presets.setCurrentText(name)
+            except Exception as exc:  # noqa: BLE001
+                QMessageBox.warning(self, "Import preset", str(exc))
+
+    def _delete_preset(self):
+        name = self.presets.currentText()
+        if name and QMessageBox.question(self, "Delete preset", f"Delete preset “{name}”?") \
+                == QMessageBox.StandardButton.Yes:
+            self.session.presets.delete(name)
+
+
 class InspectorPanel(QWidget):
     def __init__(self, services, parent=None):
         super().__init__(parent)
@@ -211,7 +371,7 @@ class InspectorPanel(QWidget):
         self.session = services.session
         self.clip: Clip | None = None
         self.layer = None
-        self._cards: dict[str, EffectCard] = {}
+        self._mix_watched = None
         EffectCard.bpm_getter = lambda: self.session.clock.bpm
 
         # --- clip section
@@ -300,60 +460,46 @@ class InspectorPanel(QWidget):
         lt.addRow("Transition", self.layer_transition)
         lt.addRow("", self.layer_duration)
 
-        # --- effects toolbar
-        self.add_fx = QPushButton(icon("fx"), " Add Effect")
-        self.add_fx.setObjectName("primary")
-        self.add_fx.clicked.connect(self._show_add_menu)
-        self.presets = QComboBox()
-        self.presets.setToolTip("Effect presets")
-        self.presets.setMinimumWidth(70)
-        apply_btn = tool_button("import", "Apply preset to clip (replaces effects)")
-        apply_btn.clicked.connect(self._apply_preset)
-        save_btn = tool_button("save", "Save clip effects as preset")
-        save_btn.clicked.connect(self._save_preset)
-        more = tool_button("menu", "Preset file actions")
-        more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        pm = QMenu(more)
-        pm.addAction("Append preset to clip", lambda: self._apply_preset(append=True))
-        pm.addAction("Export preset…", self._export_preset)
-        pm.addAction("Import preset…", self._import_preset)
-        pm.addSeparator()
-        pm.addAction("Delete preset", self._delete_preset)
-        more.setMenu(pm)
-        preset_row = QHBoxLayout()
-        preset_row.setSpacing(4)
-        preset_row.addWidget(QLabel("Preset"))
-        preset_row.addWidget(self.presets, 1)
-        for b in (apply_btn, save_btn, more):
-            preset_row.addWidget(b)
-
-        self.cards_box = QWidget()
-        self.cards_layout = QVBoxLayout(self.cards_box)
-        self.cards_layout.setContentsMargins(0, 0, 0, 0)
-        self.cards_layout.setSpacing(6)
-        self.empty_hint = QLabel("No effects. Use “Add Effect” to build a chain;\n"
-                                 "effects are processed top to bottom.")
-        self.empty_hint.setObjectName("dim")
-        self.empty_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # --- effect chains
+        self.fx_editor = EffectChainEditor(self.session, "clip")
+        self.mix_editor = EffectChainEditor(self.session, "clip mix")
+        mix_hint = QLabel("Run on the whole composition while this clip plays (e.g. the color grade of a "
+                          "look that combines several layers). They switch off with the clip.")
+        mix_hint.setObjectName("dim")
+        mix_hint.setWordWrap(True)
+        self.master_editor = EffectChainEditor(self.session, "composition")
+        self.master_editor.set_target(self.session.master_fx)
+        master_hint = QLabel("Run on the finished mix of all layers (before mapping / output).")
+        master_hint.setObjectName("dim")
+        master_hint.setWordWrap(True)
 
         content = QWidget()
         cl = QVBoxLayout(content)
         cl.setContentsMargins(8, 8, 8, 8)
         cl.setSpacing(8)
-        cl.addWidget(self.title)
-        cl.addWidget(self.subtitle)
-        cl.addLayout(form)
-        cl.addWidget(section_label("Effects"))
-        cl.addWidget(self.add_fx)
-        cl.addLayout(preset_row)
-        cl.addWidget(self.cards_box)
-        cl.addWidget(self.empty_hint)
-        cl.addWidget(section_label("Transform"))
-        cl.addWidget(tf_box)
-        cl.addWidget(section_label("Clip playback & mix"))
-        cl.addLayout(pb)
-        cl.addWidget(section_label("Layer transition"))
-        cl.addLayout(lt)
+        self.clip_head = QWidget()
+        ch = QVBoxLayout(self.clip_head)
+        ch.setContentsMargins(0, 0, 0, 0)
+        ch.addWidget(self.title)
+        ch.addWidget(self.subtitle)
+        ch.addLayout(form)
+        self.sec_effects = CollapsibleSection("Effects", "inspector.effects")
+        self.sec_effects.add_widget(self.fx_editor)
+        self.sec_mix = CollapsibleSection("Mix effects (while playing)", "inspector.mix", expanded=False)
+        self.sec_mix.add_widget(mix_hint)
+        self.sec_mix.add_widget(self.mix_editor)
+        self.sec_transform = CollapsibleSection("Transform", "inspector.transform")
+        self.sec_transform.add_widget(tf_box)
+        self.sec_playback = CollapsibleSection("Clip playback & mix", "inspector.playback")
+        self.sec_playback.add_layout(pb)
+        self.sec_transition = CollapsibleSection("Layer transition", "inspector.transition")
+        self.sec_transition.add_layout(lt)
+        self.sec_master = CollapsibleSection("Composition effects", "inspector.master", expanded=False)
+        self.sec_master.add_widget(master_hint)
+        self.sec_master.add_widget(self.master_editor)
+        for w in (self.clip_head, self.sec_effects, self.sec_mix, self.sec_transform, self.sec_playback,
+                  self.sec_transition, self.sec_master):
+            cl.addWidget(w)
         cl.addStretch(1)
         self.content = content
         scroll = QScrollArea()
@@ -367,12 +513,12 @@ class InspectorPanel(QWidget):
         deck = self.session.layers
         deck.selection_changed.connect(self.refresh_binding)
         deck.grid_changed.connect(self.refresh_binding)
-        self.session.presets.changed.connect(self._refresh_presets)
+        self.session.master_fx.effects_changed.connect(self._update_master_title)
         self.session.composition_changed.connect(self._update_position_scale)
         self.session.media.item_added.connect(lambda _: self._fill_sources())
         self.session.media.item_removed.connect(lambda _: self._fill_sources())
-        self._refresh_presets()
         self._fill_sources()
+        self._update_master_title()
         self.refresh_binding()
 
     # --- binding ----------------------------------------------------------------
@@ -385,13 +531,10 @@ class InspectorPanel(QWidget):
 
     def set_clip(self, clip: Clip | None, layer=None):
         if self.clip is not None:
-            for sig, slot in ((self.clip.changed, self._on_clip_changed),
-                              (self.clip.effects_changed, self._rebuild_cards),
-                              (self.clip.effect_value_changed, self._on_value_changed)):
-                try:
-                    sig.disconnect(slot)
-                except (RuntimeError, TypeError):
-                    pass
+            try:
+                self.clip.changed.disconnect(self._on_clip_changed)
+            except (RuntimeError, TypeError):
+                pass
         if self.layer is not None:
             try:
                 self.layer.changed.disconnect(self._on_layer_changed)
@@ -400,12 +543,12 @@ class InspectorPanel(QWidget):
         self.clip, self.layer = clip, layer
         if clip is not None:
             clip.changed.connect(self._on_clip_changed)
-            clip.effects_changed.connect(self._rebuild_cards)
-            clip.effect_value_changed.connect(self._on_value_changed)
         if layer is not None:
             layer.changed.connect(self._on_layer_changed)
-        self.content.setEnabled(clip is not None or layer is not None)
-        for w in (self.add_fx, self.presets, self.name_edit, self.source):
+        for w in (self.clip_head, self.sec_effects, self.sec_transform, self.sec_playback):
+            w.setEnabled(clip is not None or layer is not None)
+        self.sec_transition.setEnabled(layer is not None)
+        for w in (self.name_edit, self.source):
             w.setEnabled(clip is not None)
         for name, w in self.tf.items():
             w.address = f"clip:{clip.uid}:transform.{name}" if clip else None
@@ -414,7 +557,18 @@ class InspectorPanel(QWidget):
         self._update_position_scale()
         self._on_clip_changed()
         self._on_layer_changed()
-        self._rebuild_cards()
+        self.fx_editor.set_target(clip)
+        if self._mix_watched is not None:
+            try:
+                self._mix_watched.effects_changed.disconnect(self._update_mix_title)
+            except (RuntimeError, TypeError):
+                pass
+        self._mix_watched = clip.mix_fx if clip is not None else None
+        if self._mix_watched is not None:
+            self._mix_watched.effects_changed.connect(self._update_mix_title)
+        self.mix_editor.set_target(self._mix_watched)
+        self.sec_mix.setEnabled(clip is not None)
+        self._update_mix_title()
 
     def _update_position_scale(self):
         w, h = self.session.composition_size
@@ -429,7 +583,7 @@ class InspectorPanel(QWidget):
         self.source.blockSignals(True)
         self.source.clear()
         for item in self.session.media:
-            prefix = {"camera": "CAM · ", "ndi": "NDI · ", "image": "IMG · "}.get(item.kind, "VID · ")
+            prefix = {"camera": "CAM · ", "ndi": "NDI · ", "gopro": "GoPro · ", "image": "IMG · "}.get(item.kind, "VID · ")
             self.source.addItem(prefix + item.name, item.uid)
         self.source.blockSignals(False)
         self._sync_source()
@@ -487,81 +641,24 @@ class InspectorPanel(QWidget):
         if prop == "media_id":
             self._on_clip_changed()
 
-    def _rebuild_cards(self):
-        for card in self._cards.values():
-            card.deleteLater()
-        self._cards.clear()
-        effects = self.clip.effects if self.clip else []
-        for inst in effects:
-            card = EffectCard(self.clip, inst)
-            self._cards[inst.uid] = card
-            self.cards_layout.addWidget(card)
-        self.empty_hint.setVisible(not effects)
+    def _update_mix_title(self):
+        chain = self._mix_watched
+        n = sum(1 for e in chain.effects if e.enabled) if chain is not None else 0
+        self.sec_mix.header.setText(f"MIX EFFECTS (WHILE PLAYING) ({n})" if n else "MIX EFFECTS (WHILE PLAYING)")
 
-    def _on_value_changed(self, uid: str, name: str):
-        card = self._cards.get(uid)
-        if card is not None:
-            card.sync(name)
+    def _update_master_title(self):
+        n = sum(1 for e in self.session.master_fx.effects if e.enabled)
+        self.sec_master.header.setText(f"COMPOSITION EFFECTS ({n})" if n else "COMPOSITION EFFECTS")
 
-    def _show_add_menu(self):
-        if self.clip is None:
-            return
-        menu = QMenu(self)
-        for category, defs in sorted(effects_by_category().items()):
-            sub = menu.addMenu(category)
-            for d in sorted(defs, key=lambda d: d.name):
-                act = sub.addAction(d.name, lambda eid=d.id: self.clip.add_effect(eid))
-                if d.description:
-                    act.setToolTip(d.description)
-            sub.setToolTipsVisible(True)
-        menu.exec(self.add_fx.mapToGlobal(self.add_fx.rect().bottomLeft()))
+    # compatibility helpers (tests / older code)
+    @property
+    def _cards(self) -> dict:
+        return self.fx_editor.cards
 
-    # --- presets ---------------------------------------------------------
-    def _refresh_presets(self):
-        current = self.presets.currentText()
-        self.presets.clear()
-        self.presets.addItems(self.session.presets.names())
-        if current:
-            self.presets.setCurrentText(current)
+    @property
+    def add_fx(self):
+        return self.fx_editor.add_fx
 
-    def _apply_preset(self, append: bool = False):
-        name = self.presets.currentText()
-        if not name or self.clip is None:
-            return
-        insts = self.session.presets.instances(name)
-        self.clip.set_effects((self.clip.effects if append else []) + insts)
-
-    def _save_preset(self):
-        if self.clip is None or not self.clip.effects:
-            QMessageBox.information(self, "Save preset", "The selected clip has no effects to save.")
-            return
-        name, ok = QInputDialog.getText(self, "Save effect preset", "Preset name:",
-                                        text=self.presets.currentText() or
-                                        f"{self.clip.display_name(self.session.media)} FX")
-        if ok and name.strip():
-            self.session.presets.save(name.strip(), self.clip.effects)
-            self.presets.setCurrentText(name.strip())
-
-    def _export_preset(self):
-        name = self.presets.currentText()
-        if not name:
-            return
-        path, _ = QFileDialog.getSaveFileName(self, "Export preset", f"{name}{PRESET_EXT}",
-                                              f"Lumina effect preset (*{PRESET_EXT})")
-        if path:
-            self.session.presets.export(name, path)
-
-    def _import_preset(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Import preset", "", f"Lumina effect preset (*{PRESET_EXT})")
-        if path:
-            try:
-                name = self.session.presets.import_file(path)
-                self.presets.setCurrentText(name)
-            except Exception as exc:  # noqa: BLE001
-                QMessageBox.warning(self, "Import preset", str(exc))
-
-    def _delete_preset(self):
-        name = self.presets.currentText()
-        if name and QMessageBox.question(self, "Delete preset", f"Delete preset “{name}”?") \
-                == QMessageBox.StandardButton.Yes:
-            self.session.presets.delete(name)
+    @property
+    def presets(self):
+        return self.fx_editor.presets

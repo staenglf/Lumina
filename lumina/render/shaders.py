@@ -63,6 +63,8 @@ vec3 blend_mode(int m, vec3 b, vec3 s) {
     if (m == 5) return abs(b - s);                                        // Difference
     if (m == 6) return max(b, s);                                         // Lighten
     if (m == 7) return min(b, s);                                         // Darken
+    if (m == 8) return 1.0 - abs(1.0 - b - s);                            // Negate
+    if (m == 9) return b + s - 2.0 * b * s;                               // Exclusion
     return s;                                                             // Normal
 }
 vec4 blend_over(vec4 base, vec4 src, float opacity, int mode) {
@@ -249,6 +251,7 @@ uniform float u_beat;         // global BPM clock position in beats
 uniform float u_bpm;
 uniform vec4 u_audio;         // bass, mids, highs, volume (0..1, audio analysis)
 uniform float u_rand;         // new random value every frame
+uniform float u_rate;         // frame length relative to 60 fps (2.0 at 30 fps): scale per-frame steps
 uniform sampler2D u_prev;     // feedback effects: this effect's previous output
 float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 vec3 rgb2hsv(vec3 c) {

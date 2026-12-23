@@ -4,6 +4,8 @@ A clip is one cell of the clip grid (layer x column). It combines
 
 * a source (`media_id`: video, image, camera or NDI item of the media library),
 * its own effect chain,
+* optional mix effects (`mix_fx`): effects that run on the whole composition while this clip is
+  the active clip of its layer (e.g. a color gradient that belongs to a multi-layer look),
 * a transform (position / scale / rotation / anchor),
 * opacity (multiplied with the layer opacity) and an optional blend-mode
   override (empty = use the layer's blend mode),
@@ -108,6 +110,8 @@ class Clip(EffectChainMixin, QObject):
         self.retrigger = True
         self.transform = Transform()
         self.effects: list[EffectInstance] = []
+        from lumina.effects.chain import EffectChain   # local import: chain.py imports this module
+        self.mix_fx = EffectChain("Mix", self)
 
     # --- properties ------------------------------------------------------
     def set(self, prop: str, value: Any) -> None:
@@ -151,6 +155,7 @@ class Clip(EffectChainMixin, QObject):
         clip = Clip.from_dict(self.to_dict())
         clip.uid = new_id()
         clip.effects = [e.clone() for e in self.effects]
+        clip.mix_fx.set_effects([e.clone() for e in self.mix_fx.effects])
         return clip
 
     def to_dict(self) -> dict:
@@ -158,6 +163,8 @@ class Clip(EffectChainMixin, QObject):
         d["uid"] = self.uid
         d["transform"] = self.transform.to_dict()
         d["effects"] = [e.to_dict() for e in self.effects]
+        if self.mix_fx.effects:
+            d["mix_effects"] = self.mix_fx.to_list()
         return d
 
     @classmethod
@@ -168,4 +175,5 @@ class Clip(EffectChainMixin, QObject):
                 setattr(clip, prop, _VALIDATORS[prop](data[prop]))
         clip.transform = Transform.from_dict(data.get("transform"))
         clip.effects = [EffectInstance.from_dict(e) for e in data.get("effects", [])]
+        clip.mix_fx.effects = [EffectInstance.from_dict(e) for e in data.get("mix_effects", [])]
         return clip
