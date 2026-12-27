@@ -12,6 +12,8 @@ Addresses are shared by the modulation system, MIDI and OSC mappings and the UI
     column:<index>:launch                   action
     global:crossfader | crossfader_enabled | bpm | transition_duration
     global:tap | resync | clear_all         actions
+    media:<uid>:crossfade | paused          folder player settings
+    media:<uid>:skip                        action (folder player: next clip)
 
 `resolve(session, address)` returns a Target with a ParamSpec (for scaling
 normalized controller values), getter/setter, or a trigger for actions.
@@ -46,6 +48,10 @@ _GLOBAL_SPECS = {
     "transition_duration": FloatParam("transition_duration", "Transition Time", 0.0, 0.0, 10.0, 0.01, "s"),
 }
 GLOBAL_ACTIONS = {"tap": "Tap Tempo", "resync": "Resync Beat", "clear_all": "Clear All Layers"}
+_FOLDER_SPECS = {
+    "crossfade": FloatParam("crossfade", "Crossfade", 1.0, 0.0, 3.0, 0.05, "s"),
+    "paused": BoolParam("paused", "Pause", False),
+}
 
 
 @dataclass
@@ -97,6 +103,8 @@ def resolve(session, address: str) -> Target | None:
                               action=lambda: session.layers.launch_column(idx))
         if kind == "global":
             return _global_target(session, parts)
+        if kind == "media":
+            return _media_target(session, parts)
     except (IndexError, ValueError):
         return None
     return None
@@ -191,8 +199,28 @@ def _global_target(session, parts) -> Target | None:
     return Target(address, spec.label, spec, *get_set)
 
 
+def _media_target(session, parts) -> Target | None:
+    item = session.media.get(parts[1])
+    if item is None or item.kind != "folder":
+        return None
+    name = parts[2]
+    address = ":".join(parts)
+    if name == "skip":
+        return Target(address, f"{item.name}: Skip", action=lambda: session.media.request_action(item.uid, "skip"))
+    spec = _FOLDER_SPECS.get(name)
+    if spec is None:
+        return None
+    from lumina.inputs.folder import DEFAULTS
+    return Target(address, f"{item.name}: {spec.label}", spec,
+                  lambda: item.options.get(name, DEFAULTS[name]),
+                  lambda v: session.media.set_options(item.uid, **{name: v}))
+
+
 def global_targets(session) -> list[Target]:
     """Fixed targets offered in mapping UIs."""
     out = [resolve(session, f"global:{n}") for n in list(_GLOBAL_SPECS) + list(GLOBAL_ACTIONS)]
     out += [resolve(session, f"column:{i}:launch") for i in range(len(session.layers.columns))]
+    for item in session.media:
+        if item.kind == "folder":
+            out += [resolve(session, f"media:{item.uid}:{n}") for n in ("skip", "paused", "crossfade")]
     return [t for t in out if t is not None]

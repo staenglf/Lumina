@@ -11,7 +11,8 @@ IMAGE = "image"
 CAMERA = "camera"     # webcam / USB camera / capture card (device = Media Foundation id)
 NDI = "ndi"           # NDI stream (device = NDI source name "MACHINE (Stream)")
 GOPRO = "gopro"       # GoPro over WLAN (device = camera IP, see lumina/inputs/gopro.py)
-LIVE_KINDS = (CAMERA, NDI, GOPRO)
+FOLDER = "folder"     # folder player: random endless playback of all videos in a folder (device = folder path)
+LIVE_KINDS = (CAMERA, NDI, GOPRO, FOLDER)
 
 
 @dataclass
@@ -31,6 +32,7 @@ class MediaItem:
     missing: bool = False
     error: str = ""
     device: str = ""          # live inputs: device id / NDI source name
+    options: dict = field(default_factory=dict)   # per-input settings (folder player, see inputs/folder.py)
 
     @property
     def is_live(self) -> bool:
@@ -51,6 +53,8 @@ class MediaItem:
             return "NDI stream" + (f" · {self.width}×{self.height}" if self.width else "")
         if self.kind == GOPRO:
             return "GoPro (WLAN)" + (f" · {self.width}×{self.height}" if self.width else "")
+        if self.kind == FOLDER:
+            return f"Folder player · {self.device}"
         parts = [f"{self.width}×{self.height}"]
         if self.is_video:
             parts.append(f"{self.duration:.1f}s @ {self.fps:.0f}fps")

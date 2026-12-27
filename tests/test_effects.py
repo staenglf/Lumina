@@ -59,6 +59,7 @@ def test_all_effects_compile_and_render(services, gradient_clip):
     neutral = {"brightness", "contrast", "saturation", "hue", "gamma", "rgb_adjust", "blur", "levels",
                "exposure", "lut", "mask_crop", "transform_fx", "sharpen", "delay_rgb", "trails",
                "strobe", "chroma_key", "mirror", "slide", "twisted",
+               "person_cutout",         # only acts on live inputs
                "auto_mask"}  # gradient has no dark areas
     assert not (set(unchanged) - neutral), set(unchanged) - neutral
 

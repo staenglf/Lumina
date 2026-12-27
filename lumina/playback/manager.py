@@ -48,6 +48,8 @@ class PlaybackManager(QObject):
         session.layers.column_launched.connect(self._on_column_launched)
         session.crossfader.changed.connect(self._on_crossfader)
         session.media.item_removed.connect(self._on_media_removed)
+        session.media.options_changed.connect(self._on_media_options)
+        session.media.action_requested.connect(self._on_media_action)
         for layer in session.layers:
             self._attach(layer)
         self._poll_timer = QTimer(self)
@@ -114,6 +116,25 @@ class PlaybackManager(QObject):
             self.set_preview_media(None)
         self.request_sync()
 
+    def _live_capture(self, media_id: str):
+        """Running shared capture of a live library item (None if no clip uses it)."""
+        item = self.session.media.get(media_id)
+        if item is None or not item.is_live:
+            return None
+        from lumina.inputs.live import HUB
+        return HUB.capture(f"{item.kind}:{item.device}")
+
+    def _on_media_options(self, media_id: str) -> None:
+        cap = self._live_capture(media_id)
+        if cap is not None and hasattr(cap, "configure"):
+            cap.configure(self.session.media.get(media_id).options)
+
+    def _on_media_action(self, media_id: str, action: str) -> None:
+        cap = self._live_capture(media_id)
+        handler = getattr(cap, action, None) if cap is not None and action in ("skip",) else None
+        if handler is not None:
+            handler()
+
     def _on_clip_launched(self, clip_uid: str) -> None:
         self.sync()
         entry = self._clips.get(clip_uid)
@@ -175,9 +196,10 @@ class PlaybackManager(QObject):
         self._syncing = True
         try:
             desired = self.desired_clips()
-            for uid in [u for u in self._sources if u not in desired
-                        or self._source_media.get(u) != desired[u][1].media_id]:
-                self._close(self._sources.pop(uid))
+            stale = [u for u in self._sources if u not in desired
+                     or self._source_media.get(u) != desired[u][1].media_id]
+            retired = [self._sources.pop(u) for u in stale]
+            for uid in stale:
                 self._source_media.pop(uid, None)
             self._clips = desired
             changed_layers = set()
@@ -189,10 +211,26 @@ class PlaybackManager(QObject):
                     self._sources[uid] = src
                     self._source_media[uid] = clip.media_id
                     changed_layers.add(layer.uid)
+            # close the old sources only now: a shared live input (camera, folder player) used by the
+            # outgoing and the incoming clip stays open instead of restarting on every column launch
+            for src in retired:
+                self._close(src)
+            self._stop_orphaned_live_inputs()
             for luid in changed_layers:
                 self.source_changed.emit(luid)
         finally:
             self._syncing = False
+
+    def _stop_orphaned_live_inputs(self) -> None:
+        """Unused live inputs linger a few seconds (see LiveHub); one whose library item is gone stops now."""
+        from lumina.inputs.live import HUB
+        idle = HUB.idle()
+        if not idle:
+            return
+        known = {f"{i.kind}:{i.device}" for i in self.session.media if i.is_live}
+        for key in idle:
+            if key not in known:
+                HUB.stop(key)
 
     def _open(self, layer: Layer, clip: Clip, preview: bool = False) -> MediaSource | None:
         item = self.session.media.get(clip.media_id)

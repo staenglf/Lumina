@@ -24,7 +24,7 @@ from lumina.clips.clip import Clip
 from lumina.core.enums import BLEND_MODES, GLOBAL_TRANSITION, TRANSITIONS
 from lumina.layers.layer import Layer
 from lumina.media.frame_preview import frame_to_qimage
-from lumina.media.item import CAMERA, IMAGE, NDI, VIDEO
+from lumina.media.item import CAMERA, FOLDER, IMAGE, NDI, VIDEO
 from lumina.ui import theme
 from lumina.ui.icons import icon
 from lumina.ui.library_panel import media_ids_from_mime
@@ -305,8 +305,9 @@ class GridCanvas(QWidget):
         p.setFont(small)
         kind = item.kind if item else ""
         badge = {VIDEO: "VID", IMAGE: "ANIM" if item and item.animated else "IMG", CAMERA: "CAM",
-                 NDI: "NDI"}.get(kind, "—")
-        color = {VIDEO: theme.ACCENT, IMAGE: theme.WARN, CAMERA: "#6ee06e", NDI: "#9b6dff"}.get(kind, theme.TEXT_DIM)
+                 NDI: "NDI", FOLDER: "DIR"}.get(kind, "—")
+        color = {VIDEO: theme.ACCENT, IMAGE: theme.WARN, CAMERA: "#6ee06e", NDI: "#9b6dff",
+                 FOLDER: "#f0b35a"}.get(kind, theme.TEXT_DIM)
         br = QRect(thumb.x() + 3, thumb.y() + 3, 8 + 6 * len(badge), 12)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(0, 0, 0, 170))

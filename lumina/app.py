@@ -91,8 +91,12 @@ class Services:
             self.output.shutdown()
         self.engine.shutdown()
         self.playback.shutdown()
+        from lumina.ai.matting import MATTING
+        MATTING.shutdown()
         from lumina.inputs.live import HUB
         HUB.shutdown()
+        if "lumina.inputs.camera" in sys.modules:       # let queued camera stops finish, end its thread
+            sys.modules["lumina.inputs.camera"].shutdown_camera_thread()
         if self.audio:
             self.audio.shutdown()
         self.thumbnails.wait(3000)
@@ -127,13 +131,21 @@ def main(argv: list[str] | None = None) -> int:
         services.shutdown()
         return code
 
+    from lumina.core.power import KEEP_AWAKE
+    from lumina.project.autosave import AutosaveManager
     from lumina.ui.main_window import MainWindow
 
     window = MainWindow(services)
     window.show()
+    if window.keep_awake_enabled():
+        KEEP_AWAKE.enable(app)
     project = next((a for a in argv[1:] if a.lower().endswith(".lumina")), None)
     if project:
         window.open_project(project)
+    elif window.restore_enabled() and "--no-restore" not in argv:
+        window.restore_last_state()
+    window.autosave = AutosaveManager(services.session, parent=window)
     code = app.exec()
+    KEEP_AWAKE.disable()
     services.shutdown()
     return code

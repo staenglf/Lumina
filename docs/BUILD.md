@@ -38,6 +38,7 @@ powershell -ExecutionPolicy Bypass -File build.ps1 -Zip         # zusätzlich di
 | Kameras | Qt Multimedia (Windows Media Foundation) – nichts zusätzlich nötig |
 | Hardware-Encoder | über die FFmpeg-DLLs von PyAV (QSV/NVENC/AMF funktionieren, wenn Treiber + GPU sie unterstützen; sonst x264) |
 | **NDI** | **nicht** gebündelt (Lizenz der NDI-Runtime). Anwender installieren die *NDI Tools*/*NDI Runtime*, oder legen `Processing.NDI.Lib.x64.dll` in `dist\Lumina\ndi\` (Weitergabe nur gemäß NDI-Lizenzbedingungen) |
+| Person Cutout | `onnxruntime-directml` inkl. `DirectML.dll` wird gebündelt (ca. 60 MB). Das **Modell** ist **nicht** enthalten (Robust Video Matting, GPL-3.0): `tools\get_matting_model.py` lädt es nach `%APPDATA%\Lumina\models`, auf anderen PCs die Datei dorthin kopieren |
 | Beispiel-Plugins | Ordner `plugins` |
 
 ## Warum „One-Folder“ statt einer einzelnen Datei?
@@ -57,4 +58,5 @@ die `COLLECT`-Stufe entfernen und `a.binaries, a.datas` direkt an `EXE(...)` üb
 - Konsolen-Build zum Debuggen: in `lumina.spec` `console=True` setzen und neu bauen.
 - GL-Fehlerprüfung aktivieren: Umgebungsvariable `LUMINA_GL_DEBUG=1`.
 - Bildfehler/Abstürze beim Video-Upload mit exotischen Treibern: `LUMINA_NO_PBO=1` schaltet auf direkte Uploads.
+- Person Cutout: `LUMINA_RVM_MODEL=C:\Pfad\modell.onnx` (anderer Ort), `LUMINA_MATTING_CPU=1` (ohne GPU, langsam).
 - NDI-DLL an anderem Ort: `LUMINA_NDI_DLL=C:\Pfad\Processing.NDI.Lib.x64.dll`.

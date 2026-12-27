@@ -21,6 +21,25 @@ QUEUE_FRAMES_MAX = 48     # extended depth while audio is starving (bad interlea
 AUDIO_LOOKAHEAD = 0.35    # seconds of audio we want buffered beyond the clock
 RESYNC_THRESHOLD = 0.6    # seconds; beyond this the clock follows the decoder
 
+# FFmpeg's native VP8/VP9 decoders ignore the alpha plane of WebM files, only libvpx decodes it
+ALPHA_DECODERS = {"vp8": "libvpx", "vp9": "libvpx-vp9"}
+ALPHA_DECODER_THREADS = 4
+
+
+def alpha_decoder(stream):
+    """Separate decoder for VP8/VP9 streams flagged with an alpha channel, or None (use the stream's own)."""
+    name = ALPHA_DECODERS.get(stream.codec_context.name)
+    if name is None or not any(k.lower() == "alpha_mode" and v == "1" for k, v in stream.metadata.items()):
+        return None
+    try:
+        cc = av.CodecContext.create(name, "r")
+        cc.thread_count = ALPHA_DECODER_THREADS
+        cc.open()
+        return cc
+    except (av.error.FFmpegError, ValueError) as exc:
+        log.warning("%s is not available, the video plays without transparency: %s", name, exc)
+        return None
+
 
 class VideoFileSource(MediaSource):
     def __init__(self, path: str, loop: bool = True, with_audio: bool = True, max_dim: int = 0):
@@ -30,6 +49,7 @@ class VideoFileSource(MediaSource):
         self._vstream = self._container.streams.video[0]
         cc = self._vstream.codec_context
         cc.thread_type = "AUTO"
+        self._alpha_cc = alpha_decoder(self._vstream)
         self.width, self.height = cc.width, cc.height
         self._fps = float(self._vstream.average_rate) if self._vstream.average_rate else 30.0
         tb = self._vstream.time_base
@@ -174,6 +194,11 @@ class VideoFileSource(MediaSource):
             self._frames.append(data)
         return True
 
+    def _decode(self, packet) -> list:
+        if self._alpha_cc is not None and packet.stream.type == "video":
+            return self._alpha_cc.decode(packet)
+        return packet.decode()
+
     def _run(self) -> None:
         streams = [self._vstream] + ([self._astream] if self._astream is not None else [])
         epoch = 0.0           # timeline offset of the current loop pass
@@ -203,6 +228,8 @@ class VideoFileSource(MediaSource):
                         epoch, target = 0.0, float(seek_to)
                         skip_until = target - 1e-3
                     self._container.seek(int((target + self._base) * av.time_base), backward=True)
+                    if self._alpha_cc is not None:
+                        self._alpha_cc.flush_buffers()      # the container only flushes its own decoders
                     demux = self._container.demux(*streams)
                     with self._cond:
                         if seek_to != "loop":
@@ -220,7 +247,7 @@ class VideoFileSource(MediaSource):
                     continue
 
                 try:
-                    decoded = packet.decode()
+                    decoded = self._decode(packet)
                 except av.error.InvalidDataError:
                     continue
                 for frame in decoded:

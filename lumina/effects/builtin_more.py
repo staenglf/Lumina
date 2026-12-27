@@ -163,6 +163,50 @@ vec4 effect(sampler2D t, vec2 uv) {
     c.a *= m;
     return c;
 }"""),
+    EffectDefinition(
+        "person_cutout", "Person Cutout", KEY, matte=True,
+        description="Cuts out people of a live input (camera, GoPro, NDI, folder player) with a neural network. "
+                    "Put it first in the chain: the mask belongs to the unprocessed picture, and all effects "
+                    "after it only affect the person. File clips pass through unchanged.",
+        params=(ChoiceParam("mode", "Show", ("Person", "Mask", "Outline"), 0),
+                FloatParam("threshold", "Threshold", 0.5, 0.02, 0.98),
+                FloatParam("softness", "Softness", 0.5),
+                FloatParam("edge", "Edge Shift", 0.0, -20.0, 20.0, 0.5, "px"),
+                FloatParam("smoothing", "Smoothing", 0.2, 0.0, 0.95),
+                FloatParam("line_width", "Line Width", 4.0, 1.0, 40.0, 0.5, "px"),
+                ColorParam("color", "Mask / Line Color", (1.0, 1.0, 1.0)),
+                IntParam("rate", "Mask Rate (max)", 30, 5, 30, "/s"),
+                ChoiceParam("on_failure", "On Failure", ("Original", "Nothing"), 0)),
+        glsl="""
+// mask grown (r > 0) or shrunk (r < 0) by |r| pixels: extremum over a disc
+float grown(vec2 uv, float r) {
+    float m = texture(u_matte, uv).r;
+    if (abs(r) < 0.05) return m;
+    for (int ring = 1; ring <= 3; ring++) {
+        float d = abs(r) * float(ring) / 3.0;
+        for (int i = 0; i < 16; i++) {
+            float a = (float(i) + 0.5 * float(ring & 1)) * 0.39269908;
+            float n = texture(u_matte, uv + vec2(cos(a), sin(a)) * d * u_texel).r;
+            m = r > 0.0 ? max(m, n) : min(m, n);
+        }
+    }
+    return m;
+}
+float cover(float m) {
+    float s = max(p_softness, 0.02) * 0.5;
+    return smoothstep(max(p_threshold - s, 0.004), min(p_threshold + s, 1.0), m);
+}
+vec4 effect(sampler2D t, vec2 uv) {
+    vec4 c = texture(t, uv);
+    if (u_matte_state == 0) return c;
+    if (u_matte_state == 2) return p_on_failure == 0 ? c : vec4(0.0);
+    if (p_mode == 2) {
+        float w = p_line_width * 0.5;
+        return vec4(p_color, cover(grown(uv, p_edge + w)) * (1.0 - cover(grown(uv, p_edge - w))) * c.a);
+    }
+    float a = cover(grown(uv, p_edge)) * c.a;
+    return p_mode == 1 ? vec4(p_color, a) : vec4(c.rgb, a);
+}"""),
     # ================================================================ color
     EffectDefinition(
         "levels", "Levels", COLOR,
@@ -347,20 +391,22 @@ vec4 prev_at(vec2 uv) {
     p = mat2(cos(a), -sin(a), sin(a), cos(a)) * p / pow(max(p_zoom, 1e-3), u_rate);
     vec2 q = p / asp + 0.5 - vec2(p_drift_x, -p_drift_y) * u_texel * u_rate;
     if (q.x < 0.0 || q.y < 0.0 || q.x > 1.0 || q.y > 1.0) return vec4(0.0);
-    if (p_blur <= 0.0) return texture(u_prev, q);
+    if (p_blur <= 0.0) return premul(texture(u_prev, q));
     vec2 o = u_texel * p_blur;
-    return (texture(u_prev, q) * 4.0 + texture(u_prev, q + vec2(o.x, 0.0)) + texture(u_prev, q - vec2(o.x, 0.0))
-            + texture(u_prev, q + vec2(0.0, o.y)) + texture(u_prev, q - vec2(0.0, o.y))) / 8.0;
+    return (premul(texture(u_prev, q)) * 4.0
+            + premul(texture(u_prev, q + vec2(o.x, 0.0))) + premul(texture(u_prev, q - vec2(o.x, 0.0)))
+            + premul(texture(u_prev, q + vec2(0.0, o.y))) + premul(texture(u_prev, q - vec2(0.0, o.y)))) / 8.0;
 }
 vec4 effect(sampler2D t, vec2 uv) {
-    vec4 c = texture(t, uv);
+    vec4 c = premul(texture(t, uv));          // premultiplied: cut-out backgrounds leave no trail
     vec4 prev = prev_at(uv);
     float k = pow(p_amount, u_rate);          // same decay per second at every render rate
-    vec4 p = prev * k;
-    if (p_mode == 0) return mix(c, prev, k);
-    if (p_mode == 1) return max(c, p);
-    if (p_mode == 2) return clamp(c + p * 0.5, 0.0, 1.0);
-    return mix(c, min(c, prev), k);
+    // trails over transparency lose at least one 8-bit step per frame, otherwise they never vanish
+    vec4 p = prev * min(k, max(prev.a - 1.0 / 255.0, 0.0) / max(prev.a, 1e-5));
+    if (p_mode == 0) return unpremul(c * (1.0 - k) + p);
+    if (p_mode == 1) return unpremul(max(c, p));
+    if (p_mode == 2) return unpremul(clamp(c + p * 0.5, 0.0, 1.0));
+    return unpremul(mix(c, min(c, prev), k));
 }"""),
     EffectDefinition(
         "delay_rgb", "Delay RGB", TIME, history=DELAY_HISTORY, history_taps=2, prepare=_delay_prepare,
@@ -370,9 +416,8 @@ vec4 effect(sampler2D t, vec2 uv) {
         glsl="""
 vec4 effect(sampler2D t, vec2 uv) {
     vec4 c = texture(t, uv);
-    vec3 d = vec3(c.r, texture(u_hist0, uv).g, texture(u_hist1, uv).b);
-    c.rgb = mix(c.rgb, d, p_amount);
-    return c;
+    vec4 d = merge_rgb(c, texture(u_hist0, uv), texture(u_hist1, uv), c.a);
+    return unpremul(mix(premul(c), premul(d), p_amount));
 }"""),
     EffectDefinition(
         "strobe", "Strobe", TIME, prepare=_strobe_prepare, uniforms=("float u_flash",),
@@ -408,10 +453,9 @@ vec4 effect(sampler2D t, vec2 uv) {
         glsl=WRAP_GLSL + """
 vec4 effect(sampler2D t, vec2 uv) {
     vec4 c = texture(t, uv);
-    c.r = sample_wrap(t, uv - vec2(p_red_x, p_red_y) * u_texel, p_wrap).r;
-    c.g = sample_wrap(t, uv - vec2(p_green_x, p_green_y) * u_texel, p_wrap).g;
-    c.b = sample_wrap(t, uv - vec2(p_blue_x, p_blue_y) * u_texel, p_wrap).b;
-    return c;
+    return merge_rgb(sample_wrap(t, uv - vec2(p_red_x, p_red_y) * u_texel, p_wrap),
+                     sample_wrap(t, uv - vec2(p_green_x, p_green_y) * u_texel, p_wrap),
+                     sample_wrap(t, uv - vec2(p_blue_x, p_blue_y) * u_texel, p_wrap), c.a);
 }"""),
     EffectDefinition(
         "shift_glitch", "Shift Glitch", GLITCH,
@@ -436,8 +480,7 @@ vec4 effect(sampler2D t, vec2 uv) {
         d.y = (hash12(vec2(col + 91.0, seed + 7.7)) - 0.5) * 2.0 * p_strength;
     vec4 c = texture(t, fract(uv + d));
     if (p_rgb != 0 && (d.x != 0.0 || d.y != 0.0)) {
-        c.r = texture(t, fract(uv + d * 1.2)).r;
-        c.b = texture(t, fract(uv + d * 0.8)).b;
+        c = merge_rgb(texture(t, fract(uv + d * 1.2)), c, texture(t, fract(uv + d * 0.8)), c.a);
     }
     return c;
 }"""),
@@ -457,7 +500,8 @@ vec4 effect(sampler2D t, vec2 uv) {
 vec4 effect(sampler2D t, vec2 uv) {
     vec2 d;
     if (p_source == 0) {
-        float l = luma(texture(t, uv).rgb) - 0.5;
+        vec4 here = texture(t, uv);
+        float l = (luma(here.rgb) - 0.5) * here.a;      // transparent pixels: no displacement
         float a = radians(p_angle);
         d = vec2(cos(a), sin(a)) * l * 2.0;
     } else {

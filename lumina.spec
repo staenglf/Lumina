@@ -17,6 +17,9 @@ hiddenimports = (
 # python-rtmidi is a compiled extension. The NDI runtime is NOT bundled (NDI license): Lumina finds
 # an installed NDI 6 runtime, or a Processing.NDI.Lib.x64.dll placed in <app>/ndi (see docs/EXTENSIONS.md).
 binaries = collect_dynamic_libs("av") + collect_dynamic_libs("rtmidi")
+# onnxruntime-directml (Person Cutout) incl. DirectML.dll. The model itself is NOT bundled: Robust Video Matting
+# is GPL-3.0. Users put it into %APPDATA%\Lumina\models (tools/get_matting_model.py, docs/BUILD.md).
+binaries += collect_dynamic_libs("onnxruntime")
 
 datas = [
     ("plugins", "plugins"),          # example effect plugins (user plugins go to %APPDATA%\Lumina\plugins)
@@ -26,6 +29,7 @@ datas = [
 # Large Qt modules Lumina does not use.
 excludes = [
     "tkinter", "matplotlib", "PIL", "pytest",
+    "sympy", "mpmath", "onnxruntime.transformers", "onnxruntime.quantization", "onnxruntime.tools",  # not needed to run models
     "PySide6.QtWebEngineCore", "PySide6.QtWebEngineWidgets", "PySide6.QtWebEngineQuick", "PySide6.QtWebChannel",
     "PySide6.QtQuick", "PySide6.QtQml", "PySide6.QtQuickWidgets", "PySide6.QtQuick3D", "PySide6.QtPdf",
     "PySide6.QtPdfWidgets", "PySide6.Qt3DCore", "PySide6.Qt3DRender", "PySide6.QtCharts",

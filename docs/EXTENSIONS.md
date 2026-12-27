@@ -175,14 +175,14 @@ Rechtsklick auf einen Regler → *Copy OSC command* liefert z. B. `/lumina/param
 
 ## 8. Effekte
 
-49 GPU-Effekte, beliebig verkettbar, jeder Parameter modulierbar und MIDI/OSC-steuerbar, Presets wie bisher.
+50 GPU-Effekte, beliebig verkettbar, jeder Parameter modulierbar und MIDI/OSC-steuerbar, Presets wie bisher.
 Mitgelieferte Presets (`lumina/effects/factory_presets.py`): die RazziaCam-Looks aus TouchDesigner
 (A = zwei Layer + Composition-Preset, B Comic, C Ghost).
 
 | Kategorie | Effekte |
 |---|---|
 | Color | Brightness, Contrast, Saturation, Hue Rotate (auch kontinuierlich, °/s), Gamma, RGB Adjust, Invert RGB (pro Kanal), Grayscale, Colorize, Levels, Exposure, Heat / Thermal, LUT (`.cube`), Gradient Map (2–5 Stopps, Luma oder RGB getrennt) |
-| Key & Mask | Chroma Key, Auto Mask (Luma), Mask / Crop |
+| Key & Mask | Person Cutout (nur Live-Quellen), Chroma Key, Auto Mask (Luma), Mask / Crop |
 | Stylize | Pixelate, Posterize, Edge Detection (Farbe, Breite, *Draw on Image*), Threshold, LoRez, PointGrid, Dots, PolkaDot |
 | Time | Trails (Feedback mit Drift/Zoom/Rotate/Blur), Delay RGB (Zeitversatz pro Kanal), Strobe |
 | Glitch | Shift RGB, Shift Glitch |
@@ -193,6 +193,19 @@ Mitgelieferte Presets (`lumina/effects/factory_presets.py`): die RazziaCam-Looks
 **Strobe-Sicherheit**: Standard ist ein ruhiger Strobe (1/2 Beat, 80 % Stärke). Über 3 Hz zeigt die Effektkarte
 eine Warnung (Fotosensitivität); *Edit → Strobe Safety Limit…* begrenzt die maximale Frequenz global
 (Standard 3 Hz, wird im Projekt gespeichert).
+
+### Alpha in Effekten
+
+Texturen enthalten *straight alpha*: Die Farbe durchsichtiger Pixel ist nur versteckt. Effekte, die mehrere Pixel oder
+frühere Bilder kombinieren, müssen mit Alpha gewichten (`premul()`, `unpremul()`, `merge_rgb()` im Shader-Header), sonst
+taucht ein freigestellter Hintergrund wieder auf. `tests/test_matting.py` prüft das für alle Effekte und Modi.
+Bewusst deckend: Stingy Sphere mit Hintergrund *Black*/*Original*, Mattenansichten von Chroma Key und Auto Mask.
+
+### Personenmaske (`matte=True`)
+
+`EffectDefinition(matte=True)` erhält `u_matte` (Rotkanal) und `u_matte_state` (0 = hier nicht verfügbar, 1 = gültig,
+2 = Modell liefert nichts). Die Maske kommt aus `lumina/ai/matting.py`: ein Thread, ein Bild Wartespeicher pro
+Live-Quelle, Ergebnis immer Bild + Maske als Paar. Clips ohne solchen Effekt zeigen weiter das neueste Kamerabild.
 
 ### Effekt-Schnittstelle (`lumina/effects/base.py`)
 

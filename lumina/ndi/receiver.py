@@ -18,7 +18,7 @@ from PySide6.QtCore import QObject, Signal
 
 from lumina.inputs.live import HUB, SharedCapture
 from lumina.ndi import lib as ndi
-from lumina.playback.frames import RGBA, RGBX, FrameData, next_serial
+from lumina.playback.frames import BGRA, BGRX, FrameData, next_serial
 
 log = logging.getLogger(__name__)
 
@@ -134,7 +134,9 @@ class NDIReceiverCapture(SharedCapture):
         src = ndi.NDISource()
         src.p_ndi_name = self.source_name.encode()
         src.p_url_address = url
-        create = ndi.NDIRecvCreateV3(src, ndi.RECV_COLOR_RGBX_RGBA, ndi.RECV_BANDWIDTH_HIGHEST, False,
+        # Not RGBX_RGBA: runtime 6.2.0.3 labels those frames RGBA but delivers the bytes as B,A,R,G
+        # (check with tools/ndi_probe.py). BGRA is correct, and the engine uploads it directly.
+        create = ndi.NDIRecvCreateV3(src, ndi.RECV_COLOR_BGRX_BGRA, ndi.RECV_BANDWIDTH_HIGHEST, False,
                                      b"Lumina")
         recv = lib.dll.NDIlib_recv_create_v3(ctypes.byref(create))
         if not recv:
@@ -149,10 +151,10 @@ class NDIReceiverCapture(SharedCapture):
                     continue
                 try:
                     w, h, stride = video.xres, video.yres, video.line_stride_in_bytes
-                    if video.p_data and w > 0 and h > 0 and video.FourCC in (ndi.FOURCC_RGBA, ndi.FOURCC_RGBX):
+                    if video.p_data and w > 0 and h > 0 and video.FourCC in (ndi.FOURCC_BGRA, ndi.FOURCC_BGRX):
                         buf = (ctypes.c_ubyte * (stride * h)).from_address(video.p_data)
                         arr = np.frombuffer(buf, np.uint8).reshape(h, stride).copy()
-                        fmt = RGBA if video.FourCC == ndi.FOURCC_RGBA else RGBX
+                        fmt = BGRA if video.FourCC == ndi.FOURCC_BGRA else BGRX
                         self.publish(FrameData(fmt, w, h, [arr], [stride // 4], pts=time.perf_counter(),
                                                full_range=True, serial=next_serial()))
                         self.connected, self.error = True, None

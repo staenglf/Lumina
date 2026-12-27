@@ -98,11 +98,28 @@ class Program:
             self.id = 0
 
 
+# live GL objects (leak diagnosis: status bar tooltip, soak test)
+LIVE = {"textures": 0, "framebuffers": 0}
+# LUMINA_GL_TRACK=1: remember where every live texture was created (leak hunting; costs a stack walk)
+TRACK = os.environ.get("LUMINA_GL_TRACK", "") not in ("", "0")
+ORIGINS: dict[int, str] = {}
+
+
+def live_texture_origins(top: int = 10) -> list[tuple[int, str]]:
+    """(count, creation stack) of the live textures, most frequent first (needs LUMINA_GL_TRACK=1)."""
+    from collections import Counter
+    return [(n, origin) for origin, n in Counter(ORIGINS.values()).most_common(top)]
+
+
 class Texture:
     def __init__(self, width: int, height: int, internal=GL.GL_RGBA8, fmt=GL.GL_RGBA, linear: bool = True):
         self.width, self.height = int(width), int(height)
         self.internal, self.fmt = internal, fmt
         self.id = int(GL.glGenTextures(1))
+        LIVE["textures"] += 1
+        if TRACK:
+            import traceback
+            ORIGINS[self.id] = "".join(traceback.format_stack(limit=7)[:-1])
         GL.glBindTexture(GL.GL_TEXTURE_2D, self.id)
         GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, internal, self.width, self.height, 0, fmt, GL.GL_UNSIGNED_BYTE, None)
         filt = GL.GL_LINEAR if linear else GL.GL_NEAREST
@@ -135,14 +152,17 @@ class Texture:
     def delete(self) -> None:
         if self.id:
             GL.glDeleteTextures([self.id])
+            ORIGINS.pop(self.id, None)
             self.id = 0
+            LIVE["textures"] -= 1
 
 
 class Framebuffer:
-    def __init__(self, width: int, height: int, stencil: bool = False):
+    def __init__(self, width: int, height: int, stencil: bool = False, internal=GL.GL_RGBA8, linear: bool = True):
         self.width, self.height = int(width), int(height)
-        self.texture = Texture(width, height)
+        self.texture = Texture(width, height, internal, GL.GL_RGBA, linear)
         self.id = int(GL.glGenFramebuffers(1))
+        LIVE["framebuffers"] += 1
         self.rbo = 0
         GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, self.id)
         GL.glFramebufferTexture2D(GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT0, GL.GL_TEXTURE_2D, self.texture.id, 0)
@@ -167,6 +187,7 @@ class Framebuffer:
         if self.id:
             GL.glDeleteFramebuffers(1, [self.id])
             self.id = 0
+            LIVE["framebuffers"] -= 1
 
 
 class PingPong:

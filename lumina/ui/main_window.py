@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+import time
 
 from PySide6.QtCore import QByteArray, QSettings, Qt, QTimer
 from PySide6.QtGui import QAction, QGuiApplication, QKeySequence, QShortcut
@@ -17,6 +18,7 @@ from lumina.control.targets import resolve
 from lumina.ui.clip_grid import ClipGridPanel
 from lumina.ui.control_panels import (AudioPanel, ControlPanel, ModulationDialog, ModulationPanel, NdiPanel,
                                       RecordPanel, TransportBar)
+from lumina.ui import theme
 from lumina.ui.icons import app_icon
 from lumina.ui.inspector_panel import InspectorPanel
 from lumina.ui.library_panel import LibraryPanel
@@ -151,6 +153,10 @@ class MainWindow(QMainWindow):
         from lumina.inputs.gopro import EVENTS as GOPRO_EVENTS
         self._gopro_states: dict[str, str] = {}
         GOPRO_EVENTS.changed.connect(self._on_gopro_status)
+        from lumina.inputs.camera import EVENTS as CAMERA_EVENTS
+        CAMERA_EVENTS.changed.connect(self._on_camera_status)
+        if services.audio is not None:
+            services.audio.status_changed.connect(self._on_audio_status)
         ui_clock().attach(services.engine)      # periodic UI repaints in step with rendered frames
         services.playback.source_error.connect(
             lambda uid, msg: self.statusBar().showMessage(f"Cannot play media: {msg}", 6000))
@@ -227,8 +233,23 @@ class MainWindow(QMainWindow):
         self._action(e, "Redo Mapping Change", self.session.mapping.redo, "Ctrl+Y")
 
         e.addSeparator()
-        self._action(e, "Strobe Safety Limit…", self._strobe_limit,
-                     tip="Maximum flash rate of strobe effects (photosensitivity safety)")
+        self._action(e, "Flash Safety Limit…", self._strobe_limit,
+                     tip="Maximum flashes per second (Strobe effect and flash guard; photosensitivity safety)")
+        guard = self._action(e, "Flash Guard (whole picture)", self._toggle_flash_guard,
+                             tip="Limits rapid brightness changes of the composition / output to the flash "
+                                 "safety limit (max. 3 per second), whatever causes them")
+        guard.setCheckable(True)
+        guard.setChecked(self.session.flash_guard)
+        self.flash_guard_action = guard
+        e.addSeparator()
+        awake = self._action(e, "Prevent Display Sleep", self._toggle_keep_awake,
+                             tip="No monitor standby, sleep or screen saver while Lumina runs")
+        awake.setCheckable(True)
+        awake.setChecked(self.keep_awake_enabled())
+        restore = self._action(e, "Restore Last State on Startup", self._toggle_restore,
+                               tip="After a restart, crash or power cut Lumina opens the show exactly as it was")
+        restore.setCheckable(True)
+        restore.setChecked(self.restore_enabled())
 
         deck = self.session.layers
         l = mb.addMenu("&Layer")
@@ -318,13 +339,65 @@ class MainWindow(QMainWindow):
 
     def _strobe_limit(self):
         v, ok = QInputDialog.getDouble(
-            self, "Strobe safety limit",
-            "Maximum strobe flash rate (Hz).\nWCAG recommends at most 3 flashes per second for audiences;\n"
-            "faster flashing can trigger seizures in people with photosensitive epilepsy.",
+            self, "Flash safety limit",
+            "Maximum flashes per second (Strobe effect and flash guard).\nWCAG recommends at most 3 flashes "
+            "per second for audiences;\nfaster flashing can trigger seizures in people with photosensitive "
+            "epilepsy.\nThe flash guard never allows more than 3.",
             self.session.strobe_limit_hz, 0.5, 25.0, 1)
         if ok:
             self.session.strobe_limit_hz = v
-            self.session.set_modified(True)
+            self.session._dirty()
+
+    def _toggle_flash_guard(self, checked: bool):
+        if not checked:
+            answer = QMessageBox.warning(
+                self, "Flash guard", "Without the flash guard, flashing content (modulated opacity, "
+                "flicker effects, fast cuts, flashing videos) reaches the audience unlimited.\n\n"
+                "Only switch it off when no audience can see the output.", QMessageBox.StandardButton.Ok
+                | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel)
+            if answer != QMessageBox.StandardButton.Ok:
+                self.flash_guard_action.setChecked(True)
+                return
+        self.session.flash_guard = checked
+        self.session._dirty()
+
+    def keep_awake_enabled(self) -> bool:
+        return str(self.settings.value("show/keep_awake", "true")).lower() == "true"
+
+    def restore_enabled(self) -> bool:
+        return str(self.settings.value("show/restore_last_state", "true")).lower() == "true"
+
+    def _toggle_keep_awake(self, checked: bool):
+        from lumina.core.power import KEEP_AWAKE
+        self.settings.setValue("show/keep_awake", "true" if checked else "false")
+        KEEP_AWAKE.enable(QApplication.instance()) if checked else KEEP_AWAKE.disable()
+
+    def _toggle_restore(self, checked: bool):
+        self.settings.setValue("show/restore_last_state", "true" if checked else "false")
+
+    def restore_last_state(self) -> bool:
+        """Reopen the show as it was when Lumina last ran (no dialogs: an unattended restart must not block)."""
+        from lumina.project.autosave import restore_state, state_path
+        if not state_path().exists():
+            return False
+        try:
+            warnings, meta = restore_state(self.session)
+        except ProjectError as exc:
+            log.warning("Could not restore the last state: %s", exc)
+            self.statusBar().showMessage(f"Could not restore the last state: {exc}", 8000)
+            return False
+        if len(QGuiApplication.screens()) < 2 and self.session.output.active:
+            modified = self.session.modified
+            self.session.output.update(active=False)     # never auto-cover the only screen
+            self.session.set_modified(modified)
+        when = time.strftime("%H:%M", time.localtime(meta.get("saved_at", time.time())))
+        how = "after an unexpected end" if not meta.get("clean_exit") else f"from {when}"
+        for w in warnings:
+            log.warning("Restore: %s", w)
+        self.statusBar().showMessage(f"Restored the last state {how}"
+                                     + (f" · {len(warnings)} warning(s), see log" if warnings else ""), 10000)
+        log.info("Restored the last state %s (project %s)", how, self.session.path or "untitled")
+        return True
 
     def _space(self):
         # inside the mapping editor Space is not needed; in text fields Qt routes it to the field
@@ -340,15 +413,43 @@ class MainWindow(QMainWindow):
         self._stats_timer.start()
 
     def _update_stats(self):
+        from lumina.core import sysinfo
+        from lumina.render.gl import LIVE
         eng = self.services.engine
         playing = sum(1 for l in self.session.layers if l.playing and l.media_id)
         out = "open" if self.services.output.is_open else "closed"
         rec = self.services.recorder
         rec_text = f" · ● REC {rec.elapsed():.0f}s" if rec.state == "recording" else \
             (" · REC paused" if rec.state == "paused" else "")
-        self.stats.setText(f"{eng.fps:4.0f} fps · render {eng.frame_ms:4.1f} ms · "
-                           f"{len(self.session.layers)} layers ({playing} playing) · "
-                           f"{len(self.session.mapping)} surfaces · output {out}{rec_text}   ")
+        mem = sysinfo.memory_mb()
+        self._mem_start = getattr(self, "_mem_start", None) or mem
+        guard = " · ⚡ flash guard" if eng.flash_guard_active else ""
+        target = eng.fps_limit
+        slow = eng.fps < 0.85 * target
+        text = (f"{eng.fps:4.0f} fps · render {eng.frame_ms:4.1f} ms · RAM {mem:,.0f} MB{guard} · "
+                f"{len(self.session.layers)} layers ({playing} playing) · "
+                f"{len(self.session.mapping)} surfaces · output {out}{rec_text}   ").replace(",", ".")
+        if text != self.stats.text():
+            self.stats.setText(text)
+        color = theme.DANGER if slow else (theme.WARN if guard else "")
+        style = f"color: {color};" if color else ""
+        if style != self.stats.styleSheet():
+            self.stats.setStyleSheet(style)
+        audio = self.services.audio
+        autosave = getattr(self, "autosave", None)
+        self.stats.setToolTip(
+            f"Rendering: {eng.fps:.1f} fps (target {target:.0f}), "
+            f"{eng.frame_ms:.2f} ms per frame\n"
+            f"Memory: {mem:,.0f} MB working set, {sysinfo.private_mb():,.0f} MB committed, "
+            f"peak {sysinfo.peak_memory_mb():,.0f} MB, since start {mem - self._mem_start:+,.0f} MB\n"
+            f"GPU objects: {LIVE['textures']} textures, {LIVE['framebuffers']} framebuffers\n"
+            f"Threads {sysinfo.thread_count()}, handles {sysinfo.handle_count()}\n"
+            f"Audio: {audio.status if audio else 'off'}"
+            + (f" ({audio.reconnects} reconnects)" if audio and audio.reconnects else "") + "\n"
+            f"Flash guard: {'on' if self.session.flash_guard else 'OFF'}"
+            + (", limiting now" if guard else "") + "\n"
+            f"Autosave: {autosave.writes if autosave else 0} writes"
+            + (f" – {autosave.last_error}" if autosave and autosave.last_error else ""))
 
     def _update_title(self):
         name = os.path.basename(self.session.path) if self.session.path else "Untitled"
@@ -468,6 +569,22 @@ class MainWindow(QMainWindow):
         self._gopro_states[key] = cap.state
         self.statusBar().showMessage(f"GoPro: {cap.status_text()}", 8000)
 
+    def _on_camera_status(self, key: str) -> None:
+        """Status bar note when a camera is lost / back (reconnects happen automatically)."""
+        from lumina.inputs.live import HUB
+        cap = HUB.capture(key)
+        if cap is None or self._gopro_states.get(key) == cap.state:
+            return
+        first = key not in self._gopro_states
+        self._gopro_states[key] = cap.state
+        if first and cap.state == "live":
+            return
+        self.statusBar().showMessage(f"Camera {cap.name or ''}: {cap.status_text()}", 10000)
+
+    def _on_audio_status(self, text: str) -> None:
+        if "reconnect" in text or "retry" in text or self.services.audio.reconnects:
+            self.statusBar().showMessage(f"Audio {text}", 10000)
+
     def _project_dir(self) -> str:
         """Last project folder, unless that is the program folder (replaced by updates/builds)."""
         stored = str(self.settings.value("dirs/project", "") or "")
@@ -512,4 +629,7 @@ class MainWindow(QMainWindow):
         self.settings.setValue("window/state", self.saveState(LAYOUT_VERSION))
         self.services.recorder.stop()
         self.services.output.shutdown()
+        autosave = getattr(self, "autosave", None)
+        if autosave is not None:
+            autosave.stop(final_save=True)
         event.accept()

@@ -17,6 +17,7 @@ RGBA = "rgba"
 BGRA = "bgra"       # uploaded with GL_BGRA (camera / NDI)
 RGBX = "rgbx"       # like RGBA but the alpha byte is ignored (opaque)
 BGRX = "bgrx"
+GRAY = "gray8"       # one 8-bit plane: masks (lumina/ai/matting.py), never a picture of its own
 NV12 = "nv12"       # Y plane + interleaved UV plane (most webcams / capture cards)
 
 _serials = itertools.count(1)
@@ -38,6 +39,9 @@ class FrameData:
     bt709: bool = True
     serial: int = 0
     owner: object = None          # keeps zero-copy plane memory alive (e.g. the PyAV frame)
+    # cross-fade (folder player): this frame is drawn with weight `mix` over `mix_from` (aspect-fit, on the GPU)
+    mix_from: "FrameData | None" = None
+    mix: float = 1.0
 
     @staticmethod
     def from_rgba(arr: np.ndarray, pts: float = 0.0) -> "FrameData":

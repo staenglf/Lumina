@@ -24,6 +24,10 @@ Advanced hooks (all optional):
   history       N -> the renderer keeps the last N input frames; `prepare()` returns
                 "_hist": [delay0, delay1, ...] (frames ago) which are bound to
                 u_hist0, u_hist1, ... (`history_taps` samplers are declared).
+  matte         True -> `u_matte` (sampler2D, red channel) holds the person mask of this clip's live input and
+                `u_matte_state` is 1. It is 2 while the model delivers nothing (warming up, failed) and 0
+                where no mask can exist (file clips, composition effects, thumbnails). An optional
+                parameter "smoothing" blends the mask over time, "rate" limits the masks per second.
   uniforms      extra uniform declarations, e.g. ("float u_flash",)
   prepare       prepare(values, ctx) -> dict of extra uniform values, evaluated on the CPU
                 every frame (ctx: time, dt, beat, bpm, audio, strobe_limit_hz, frame).
@@ -54,6 +58,7 @@ class EffectDefinition:
     feedback: bool = False
     history: int = 0
     history_taps: int = 0
+    matte: bool = False
     uniforms: tuple[str, ...] = ()
     prepare: Callable[[dict, dict], dict] | None = field(default=None, compare=False)
 

@@ -28,6 +28,10 @@ def _draw(name: str, p: QPainter, c: str) -> None:
     if name == "play":
         p.setBrush(QColor(c)); p.setPen(Qt.PenStyle.NoPen)
         p.drawPolygon(QPolygonF([QPointF(10, 7), QPointF(25, 16), QPointF(10, 25)]))
+    elif name == "next":
+        p.setBrush(QColor(c)); p.setPen(Qt.PenStyle.NoPen)
+        p.drawPolygon(QPolygonF([QPointF(8, 7), QPointF(20, 16), QPointF(8, 25)]))
+        p.drawRoundedRect(QRectF(21, 7, 4, 18), 1, 1)
     elif name == "pause":
         p.setBrush(QColor(c)); p.setPen(Qt.PenStyle.NoPen)
         p.drawRoundedRect(QRectF(9, 7, 5, 18), 1, 1); p.drawRoundedRect(QRectF(18, 7, 5, 18), 1, 1)

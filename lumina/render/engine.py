@@ -9,8 +9,10 @@ Pipeline per tick (all on the GPU, one shared OpenGL context):
         = clip A [+ clip B] with transform, clip opacity and transition / crossfader mix
     composition = blend(layer canvases bottom->top, layer opacity, blend mode)
                   -> composition effects (master chain + mix effects of active clips)
+                  -> flash guard (max. N flashes per second, see render/flash_guard.py)
     output      = mapping surfaces (stencil-masked polygons, per-pixel homography)
                   or the composition fitted to the output when mapping is off
+                  -> flash guard
     taps        = asynchronous PBO readbacks for recording / NDI
 
 Parameter values come from the models, passed through the ModulationEngine
@@ -31,6 +33,7 @@ import numpy as np
 from PySide6.QtCore import QObject, QTimer, Qt, Signal
 from PySide6.QtGui import QOffscreenSurface, QOpenGLContext
 
+from lumina.ai.matting import MATTING
 from lumina.core.performance import REFERENCE_FPS
 from lumina.clips.transform import TRANSFORM_SPECS, inverse_uv_matrix
 from lumina.core.enums import blend_index, fit_scale
@@ -38,22 +41,27 @@ from lumina.core.params import FILE, FloatParam
 from lumina.effects.base import EffectDefinition
 from lumina.mapping.geometry import quad_pixel_size
 from lumina.mapping.surface import COMPOSITION
-from lumina.playback.frames import BGRA, BGRX, NV12, RGBX, YUV420, FrameData
+from lumina.playback.frames import BGRA, BGRX, GRAY, NV12, RGBX, YUV420, FrameData
 from lumina.playback.manager import PlaybackManager
 from lumina.render import shaders
 from lumina.render.gl import GL, Framebuffer, PingPong, Program, ShaderError, Texture, ensure_pingpong
+from lumina.render.flash_guard import FlashGuard
 from lumina.render.resources import get_loader
 from lumina.session import Session
 
 log = logging.getLogger(__name__)
 
 MAX_LAYER_DIM = 2048
+PREWARM_DELAY_S = 3.0          # start compiling unused effect shaders this long after start-up
+PREWARM_MIN_SPARE_S = 0.008    # ... only in frames that leave this much (and half) of their budget
 SURFACE_COLORS = [(0.13, 0.72, 0.81), (0.95, 0.55, 0.15), (0.55, 0.85, 0.3), (0.85, 0.3, 0.6),
                   (0.95, 0.85, 0.2), (0.45, 0.45, 0.95), (0.9, 0.3, 0.3), (0.3, 0.9, 0.75)]
 _OPACITY = FloatParam("opacity", "Opacity", 1.0)
 _XFADE = FloatParam("crossfader", "Crossfader", 0.0)
 _TRANSITION_MODE = {"Crossfade": 0, "Fade to Black": 1, "Fade to White": 1, "Dissolve": 2}
 _IDENTITY = np.eye(3)
+MATTE_UNIT = 7                 # texture unit of u_matte (1 = feedback, 2.. = history, 8.. = file parameters)
+MATTE_REF_S = 1 / 15          # mask smoothing is specified per 1/15 s
 
 
 def _blit(src: Framebuffer, dst: Framebuffer) -> None:
@@ -100,6 +108,13 @@ class _Planes:
         self._pbo_size = 0
         self._pbo_index = 0
         self._pending = None
+        self._aux: "_Planes | None" = None     # outgoing frame of a cross-fade (FrameData.mix_from)
+        self.mask: "_Planes | None" = None     # person mask that belongs to this frame (ai/matting.py)
+
+    def aux(self) -> "_Planes":
+        if self._aux is None:
+            self._aux = _Planes()
+        return self._aux
 
     def _ensure_pbos(self, size: int) -> None:
         if self._pbos and self._pbo_size >= size:
@@ -120,12 +135,17 @@ class _Planes:
 
     def _prepare_textures(self, frame: FrameData) -> None:
         if self.fmt != frame.fmt or self.size != (frame.width, frame.height):
-            self.delete()
+            # only this frame's textures: the cross-fade planes (aux) manage their own size
+            for t in self.textures:
+                t.delete()
+            self.textures = []
             w, h = frame.width, frame.height
             cw, ch = (w + 1) // 2, (h + 1) // 2
             if frame.fmt == YUV420:
                 self.textures = [Texture(w, h, GL.GL_R8, GL.GL_RED), Texture(cw, ch, GL.GL_R8, GL.GL_RED),
                                  Texture(cw, ch, GL.GL_R8, GL.GL_RED)]
+            elif frame.fmt == GRAY:
+                self.textures = [Texture(w, h, GL.GL_R8, GL.GL_RED)]
             elif frame.fmt == NV12:
                 self.textures = [Texture(w, h, GL.GL_R8, GL.GL_RED), Texture(cw, ch, GL.GL_RG8, GL.GL_RG)]
             elif frame.fmt in (BGRA, BGRX):
@@ -204,6 +224,12 @@ class _Planes:
             self._pbos, self._pbo_size = [], 0
         self.serial = -1
         self.fmt = None
+        if self._aux is not None:
+            self._aux.delete()
+            self._aux = None
+        if self.mask is not None:
+            self.mask.delete()
+            self.mask = None
 
 
 class _FxState:
@@ -214,11 +240,17 @@ class _FxState:
         self.ring: list[Framebuffer] = []
         self.pos = -1
         self.count = 0
+        self.matte: list[Framebuffer] = []       # smoothed person mask: [current, previous]
+        self.matte_serial = -1
+        self.matte_time = 0.0
 
     def delete(self) -> None:
         if self.feedback:
             self.feedback.delete()
             self.feedback = None
+        for fb in self.matte:
+            fb.delete()
+        self.matte, self.matte_serial = [], -1
         for fb in self.ring:
             fb.delete()
         self.ring = []
@@ -310,6 +342,8 @@ class RenderEngine(QObject):
         self.session = session
         self.playback = playback
         self.modulation = None       # ModulationEngine (set by Services)
+        self.matting = MATTING       # person masks for live inputs (Person Cutout)
+        self._matte_check = 0.0
         self._ctx: QOpenGLContext | None = None
         self._surface: QOffscreenSurface | None = None
         self._clips: dict[str, _SourceGPU] = {}        # clip uid -> gpu
@@ -323,7 +357,10 @@ class RenderEngine(QObject):
         self._comp: PingPong | None = None
         self._master_fx: dict[str, _FxState] = {}   # composition effects state
         self._out: PingPong | None = None
+        self.flash_guards = {"composition": FlashGuard("composition"), "output": FlashGuard("output")}
         self._effect_programs: dict[str, Program | None] = {}
+        self._prewarm: list | None = None
+        self._started_at = time.perf_counter()
         self._resources: dict[tuple[str, str], tuple] = {}
         self._taps: list = []
         self._tap_gpu: dict[str, _TapGPU] = {}
@@ -375,7 +412,9 @@ class RenderEngine(QObject):
         GL.glVertexAttribPointer(0, 2, GL.GL_FLOAT, GL.GL_FALSE, 0, None)
         GL.glBindVertexArray(0)
         self._convert = Program(shaders.QUAD_VS, shaders.CONVERT_FS)
+        self._unpremultiply = Program(shaders.QUAD_VS, shaders.UNPREMULTIPLY_FS)
         self._composite = Program(shaders.QUAD_VS, shaders.COMPOSITE_FS)
+        self._matte_smooth = Program(shaders.QUAD_VS, shaders.MATTE_SMOOTH_FS)
         self._layer_prog = Program(shaders.QUAD_VS, shaders.LAYER_FS)
         self._tap_prog = Program(shaders.QUAD_VS, shaders.TAP_FS)
         self._tap_nv12_prog = Program(shaders.QUAD_VS, shaders.TAP_NV12_FS)
@@ -388,6 +427,7 @@ class RenderEngine(QObject):
 
     def start(self) -> None:
         self._running = True
+        self._started_at = time.perf_counter()
         self._next_deadline = time.perf_counter()
         self._timer.start(0)
 
@@ -403,6 +443,9 @@ class RenderEngine(QObject):
         self._next_deadline += self._period
         if self._next_deadline < now - self._period:   # fell behind: don't try to catch up
             self._next_deadline = now
+        if self._next_deadline - now > max(PREWARM_MIN_SPARE_S, 0.5 * self._period):
+            self._prewarm_one()
+            now = time.perf_counter()
         self._timer.start(max(0, int((self._next_deadline - now) * 1000)))
 
     def shutdown(self) -> None:
@@ -424,6 +467,9 @@ class RenderEngine(QObject):
         for pp in (self._comp, self._out):
             if pp:
                 pp.delete()
+        for guard in self.flash_guards.values():
+            guard.delete()
+        FlashGuard.release_shared()
         for prog in self._effect_programs.values():
             if prog:
                 prog.delete()
@@ -512,6 +558,24 @@ class RenderEngine(QObject):
                 self._effect_programs[defn.id] = None
         return self._effect_programs[defn.id]
 
+    def _prewarm_one(self) -> None:
+        """Compile one not yet used effect shader in a frame's spare time.
+
+        Effect shaders are otherwise compiled on first use (~10 ms each on an iGPU), which shows up as a
+        hitch exactly when the VJ adds an effect live. After start-up all of them are compiled in the
+        background, one per frame, only while the frame budget has room for it.
+        """
+        if self._prewarm is None:
+            if time.perf_counter() - self._started_at < PREWARM_DELAY_S:
+                return
+            from lumina.effects.base import all_effects
+            self._prewarm = [d for d in all_effects() if d.id not in self._effect_programs]
+        if not self._prewarm or self._ctx is None or not self._ctx.makeCurrent(self._surface):
+            return
+        defn = self._prewarm.pop()
+        if defn.id not in self._effect_programs:
+            self._effect_program(defn)
+
     def compile_effect(self, defn: EffectDefinition) -> bool:
         """Compile an effect immediately (used by tests and plugin validation)."""
         if self._ctx is None or not self._ctx.makeCurrent(self._surface):
@@ -598,10 +662,34 @@ class RenderEngine(QObject):
             gpu.planes = gpu.own_planes
         return gpu.planes
 
-    def _process_source(self, gpu: _SourceGPU, frame: FrameData | None, effects, share_key: str | None = None) -> None:
+    def _draw_converted(self, planes: "_Planes", premultiply: bool = False) -> None:
+        """Draw uploaded planes (YUV / NV12 / RGBA) as RGBA into the bound framebuffer / viewport."""
+        prog = self._convert
+        prog.use()
+        prog.set_int("u_premul", 1 if premultiply else 0)
+        prog.set_int("u_flip", 0)
+        fmt = planes.fmt
+        if fmt in (YUV420, NV12):
+            coef, coef2 = shaders.YUV_COEFFS[(planes.meta.bt709, planes.meta.full_range)]
+            prog.set_int("u_mode", 1 if fmt == YUV420 else 2)
+            prog.set_vec4("u_coef", *coef)
+            prog.set_vec2("u_coef2", *coef2)
+        else:
+            prog.set_int("u_mode", 3 if fmt in (RGBX, BGRX) else 0)
+        for unit, tex in enumerate(planes.textures):
+            tex.bind(unit)
+            prog.set_int(f"u_tex{unit}", unit)
+        self._draw_quad()
+
+    def _process_source(self, gpu: _SourceGPU, frame: FrameData | None, effects, share_key: str | None = None,
+                        matte=None) -> None:
+        """matte: None (effects get no person mask), a MatteResult whose frame is `frame`, or False (the model
+        delivers nothing at the moment)."""
         self._planes_for(gpu, share_key)
         if frame is not None:
             gpu.planes.upload(frame)
+            if frame.mix_from is not None:
+                gpu.planes.aux().upload(frame.mix_from)
         if gpu.meta is None:
             gpu.result = None
             return
@@ -615,25 +703,46 @@ class RenderEngine(QObject):
 
         # 1) colour conversion into the working framebuffer
         pp.back.bind()
-        prog = self._convert
-        prog.use()
-        prog.set_int("u_flip", 0)
-        fmt = gpu.planes.fmt
-        if fmt in (YUV420, NV12):
-            coef, coef2 = shaders.YUV_COEFFS[(gpu.meta.bt709, gpu.meta.full_range)]
-            prog.set_int("u_mode", 1 if fmt == YUV420 else 2)
-            prog.set_vec4("u_coef", *coef)
-            prog.set_vec2("u_coef2", *coef2)
+        mixing = frame if frame is not None else gpu.meta
+        aux = gpu.planes.aux() if mixing.mix_from is not None and mixing.mix < 1.0 else None
+        if aux is not None and aux.meta is not None:
+            # cross-fade: outgoing frame aspect-fit underneath, incoming frame blended on top; premultiplied
+            # and over transparent, so that lower layers stay visible through both clips and beside them
+            GL.glClearColor(0.0, 0.0, 0.0, 0.0)
+            GL.glClear(GL.GL_COLOR_BUFFER_BIT)
+            aw, ah = aux.size
+            k = min(w / max(aw, 1), h / max(ah, 1))
+            vw, vh = max(1, round(aw * k)), max(1, round(ah * k))
+            GL.glViewport((w - vw) // 2, (h - vh) // 2, vw, vh)
+            self._draw_converted(aux, premultiply=True)
+            GL.glViewport(0, 0, w, h)
+            GL.glEnable(GL.GL_BLEND)
+            GL.glBlendColor(0.0, 0.0, 0.0, max(0.0, min(1.0, float(mixing.mix))))
+            GL.glBlendFunc(GL.GL_CONSTANT_ALPHA, GL.GL_ONE_MINUS_CONSTANT_ALPHA)
+            try:
+                self._draw_converted(gpu.planes, premultiply=True)
+            finally:
+                GL.glDisable(GL.GL_BLEND)
+            pp.swap()
+            pp.back.bind()
+            self._unpremultiply.use()
+            self._unpremultiply.set_int("u_flip", 0)
+            self._unpremultiply.set_int("u_tex", 0)
+            pp.front.texture.bind(0)
+            self._draw_quad()
         else:
-            prog.set_int("u_mode", 3 if fmt in (RGBX, BGRX) else 0)
-        for unit, tex in enumerate(gpu.planes.textures):
-            tex.bind(unit)
-            prog.set_int(f"u_tex{unit}", unit)
-        self._draw_quad()
+            self._draw_converted(gpu.planes)
         pp.swap()
 
         # 2) effect chain
-        self._apply_effects(pp, effects, gpu.fx, self.fx_ctx)
+        ctx = self.fx_ctx
+        if matte is not None:
+            if matte and gpu.planes.mask is None:
+                gpu.planes.mask = _Planes()
+            if matte:
+                gpu.planes.mask.upload(matte.mask)       # shared like the frame: once per new mask
+            ctx = {**ctx, "matte": (gpu.planes.mask, matte) if matte else False}
+        self._apply_effects(pp, effects, gpu.fx, ctx)
         gpu.result = pp.front.texture
 
     def _apply_effects(self, pp: PingPong, effects, fx_states: dict, ctx: dict) -> None:
@@ -651,14 +760,20 @@ class RenderEngine(QObject):
             values = self._effect_values(inst)
             extra = defn.prepare(values, ctx) if defn.prepare else {}
             state = None
-            if defn.feedback or defn.history:
+            matte = ctx.get("matte") if defn.matte else None
+            if defn.feedback or defn.history or matte:
                 alive.add(inst.uid)
                 state = fx_states.get(inst.uid)
                 if state is None:
                     state = fx_states[inst.uid] = _FxState()
+            mask_tex = self._smoothed_matte(state, *matte, float(values.get("smoothing", 0.0))) if matte else None
             eprog.use()
             eprog.set_int("u_flip", 0)
             eprog.set_int("u_tex", 0)
+            if defn.matte:
+                (mask_tex or self._black).bind(MATTE_UNIT)
+                eprog.set_int("u_matte", MATTE_UNIT)
+                eprog.set_int("u_matte_state", 1 if matte else (2 if matte is False else 0))
             eprog.set_vec2("u_resolution", w, h)
             eprog.set_vec2("u_texel", 1.0 / w, 1.0 / h)
             eprog.set_float("u_time", ctx.get("t", self.time))
@@ -714,6 +829,64 @@ class RenderEngine(QObject):
         for uid in [u for u in fx_states if u not in alive]:
             fx_states.pop(uid).delete()
 
+    def _smoothed_matte(self, state: _FxState, planes: "_Planes", result, smoothing: float) -> Texture:
+        """Mask blended with the previous masks of this effect. Advances once per new mask, not per rendered
+        frame, so the look does not depend on the render rate."""
+        raw = planes.textures[0]
+        if smoothing <= 0.0:
+            state.matte_serial = -1
+            return raw
+        if state.matte and (state.matte[0].width, state.matte[0].height) != (raw.width, raw.height):
+            for fb in state.matte:
+                fb.delete()
+            state.matte, state.matte_serial = [], -1
+        if not state.matte:
+            state.matte = [Framebuffer(raw.width, raw.height, internal=GL.GL_R16F) for _ in range(2)]
+            for fb in state.matte:          # new textures hold leftovers of the graphics memory
+                fb.bind()
+                GL.glClearColor(0.0, 0.0, 0.0, 0.0)
+                GL.glClear(GL.GL_COLOR_BUFFER_BIT)
+        if state.matte_serial != result.mask.serial:
+            dt = result.time - state.matte_time
+            fresh = state.matte_serial < 0 or not 0.0 < dt < 1.0
+            state.matte.reverse()
+            state.matte[0].bind()
+            prog = self._matte_smooth
+            prog.use()
+            prog.set_int("u_flip", 0)
+            prog.set_int("u_tex", 0)
+            prog.set_int("u_prev", 1)
+            prog.set_float("u_keep", 0.0 if fresh else smoothing ** (dt / MATTE_REF_S))
+            state.matte[1].texture.bind(1)
+            raw.bind(0)
+            self._draw_quad()
+            state.matte_serial, state.matte_time = result.mask.serial, result.time
+        return state.matte[0].texture
+
+    def _matte_requests(self, needed: dict, sources: dict, frames: dict) -> dict:
+        """share key -> (MatteResult or False) of the live inputs whose clips cut out people."""
+        rates: dict[str, float] = {}
+        for uid, clip in needed.items():
+            key = getattr(sources.get(uid), "share_key", None)
+            if not key:
+                continue
+            for inst in clip.effects:
+                if inst.enabled and inst.definition is not None and inst.definition.matte:
+                    rate = float(self._effect_values(inst).get("rate", 30))
+                    rates[key] = max(rates.get(key, 0.0), rate)
+        done = {}
+        for uid in needed:
+            src = sources.get(uid)
+            key = getattr(src, "share_key", None)
+            if key in rates and key not in done:
+                done[key] = self.matting.submit(key, frames.get(uid), rates[key]) or False
+        if self._last_now - self._matte_check > 2.0:       # prepare the model before a clip needs it
+            self._matte_check = self._last_now
+            if not rates and any(i.enabled and i.definition is not None and i.definition.matte
+                                 for _, _, clip in self.session.layers.all_clips() for i in clip.effects):
+                self.matting.warm_up()
+        return done
+
     def _push_history(self, state: _FxState, src: Framebuffer, length: int) -> None:
         if state.ring and (state.ring[0].width, state.ring[0].height) != (src.width, src.height):
             for fb in state.ring:
@@ -758,7 +931,9 @@ class RenderEngine(QObject):
             self._render_layer_canvases(plans)
             self._render_composition()
             self._render_master_effects()
+            self._apply_flash_guard("composition", self._comp, now)
             self._render_output()
+            self._apply_flash_guard("output", self._out, now)
             self._process_taps(now)
             GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, 0)
             GL.glBindVertexArray(0)
@@ -773,6 +948,23 @@ class RenderEngine(QObject):
             self._ctx.doneCurrent()
         self._update_stats(time.perf_counter() - t_start)
         self.frame_rendered.emit()
+
+    def _apply_flash_guard(self, name: str, pp: PingPong | None, now: float) -> None:
+        guard = self.flash_guards[name]
+        mapping = self.session.mapping
+        # without mapping surfaces the output is only the (already guarded) composition fitted to the canvas:
+        # a second guard in series would add its own, phase-shifted 1 s window and damp more than needed
+        redundant = name == "output" and (not mapping.enabled or not len(mapping))
+        if pp is None or redundant or not getattr(self.session, "flash_guard", True):
+            if guard._size != (0, 0):
+                guard.reset()          # starts fresh when switched on again
+            return
+        guard.process(pp.front, pp.back, now - self._t0, self.session.strobe_limit_hz)
+        pp.swap()
+
+    @property
+    def flash_guard_active(self) -> bool:
+        return any(g.active for g in self.flash_guards.values())
 
     def _update_stats(self, dt: float) -> None:
         self._fps_count += 1
@@ -843,8 +1035,10 @@ class RenderEngine(QObject):
         for uid in [u for u in self._clips if u not in sources]:
             self._clips.pop(uid).delete()
         work, jobs, staged = [], [], []
+        frames = {uid: src.current_frame() for uid, src in sources.items()}   # always poll so decoders keep advancing
+        mattes = self._matte_requests(needed, sources, frames)
         for uid, src in sources.items():
-            frame = src.current_frame()   # always poll so decoders keep advancing
+            frame = frames[uid]
             clip = needed.get(uid)
             if clip is None:
                 continue
@@ -852,18 +1046,28 @@ class RenderEngine(QObject):
             if gpu is None:
                 gpu = self._clips[uid] = _SourceGPU()
             share_key = getattr(src, "share_key", None)
+            matte = None
+            if share_key in mattes and any(i.enabled and i.definition is not None and i.definition.matte
+                                           for i in clip.effects):
+                matte = mattes[share_key]
+                if matte:           # the picture the mask was made from; other clips keep the newest one
+                    frame, share_key = matte.frame, f"{share_key}#matte"
             planes = self._planes_for(gpu, share_key)
             if frame is not None:
-                j = planes.begin_upload(frame)
-                if j:
-                    jobs.extend(j)
-                    staged.append(planes)
-            work.append((gpu, frame, clip, share_key))
+                for fr, aux in ((frame, False), (frame.mix_from, True)):
+                    if fr is None:
+                        continue
+                    pl = planes.aux() if aux else planes      # resolved only now (never a stale object)
+                    j = pl.begin_upload(fr)
+                    if j:
+                        jobs.extend(j)
+                        staged.append(pl)
+            work.append((gpu, frame, clip, share_key, matte))
         _copy_jobs(jobs)                        # memcpy into all mapped PBOs, then queue the uploads
         for planes in staged:
             planes.finish_upload()
-        for gpu, frame, clip, share_key in work:
-            self._process_source(gpu, frame, clip.effects, share_key)
+        for gpu, frame, clip, share_key, matte in work:
+            self._process_source(gpu, frame, clip.effects, share_key, matte)
         for key in [k for k, p in self._shared.items() if p.used < self._last_now]:
             self._shared.pop(key).delete()
 
@@ -893,6 +1097,9 @@ class RenderEngine(QObject):
         alive = {l.uid for l in self.session.layers}
         for uid in [u for u in self._layer_fb if u not in alive]:
             self._layer_fb.pop(uid).delete()
+        for cache in (self._layer_blend, self._layer_opacity):
+            for uid in [u for u in cache if u not in alive]:
+                cache.pop(uid)
         self._layer_valid.clear()
         self._layer_drawn.clear()
         prog = self._layer_prog
@@ -1013,6 +1220,7 @@ class RenderEngine(QObject):
             prog.use()
             prog.set_int("u_flip", 0)
             prog.set_int("u_mode", 0)
+            prog.set_int("u_premul", 0)
             tex.bind(0)
             prog.set_int("u_tex0", 0)
             self._draw_quad()

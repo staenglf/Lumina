@@ -11,7 +11,7 @@ MIDI/OSC learn.
 from __future__ import annotations
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout,
                                QInputDialog, QLabel, QLineEdit, QMenu, QMessageBox, QPushButton,
                                QScrollArea, QToolButton, QVBoxLayout, QWidget)
 
@@ -26,6 +26,119 @@ from lumina.ui.icons import icon
 from lumina.ui.widgets import CollapsibleSection, ColorButton, NumericSlider, ValueSlider, tool_button
 
 STROBE_WARN_HZ = 3.0
+
+
+class FolderPlayerPanel(QWidget):
+    """Settings + transport of a folder player (lumina/inputs/folder.py). Edits MediaItem.options only."""
+
+    def __init__(self, session, parent=None):
+        super().__init__(parent)
+        from lumina.inputs.folder import DEFAULTS, MAX_CROSSFADE
+        self.session = session
+        self.item = None
+        self.status = QLabel("")
+        self.status.setObjectName("dim")
+        self.status.setWordWrap(True)
+        self.crossfade = ValueSlider("Crossfade", 0, MAX_CROSSFADE, DEFAULTS["crossfade"],
+                                     default=DEFAULTS["crossfade"], decimals=2, suffix=" s")
+        self.crossfade.setToolTip("Cross-fade between two clips (0 = hard cut)")
+        self.crossfade.valueChanged.connect(lambda v: self._set(crossfade=v))
+        self.random_start = QCheckBox("Random start point")
+        self.random_start.setToolTip("Long clips start at a random position instead of the beginning")
+        self.random_start.toggled.connect(lambda v: self._set(random_start=v))
+        self.max_enabled = QCheckBox("Max duration")
+        self.max_enabled.setToolTip("Play every clip for a random time between min and max, then switch")
+        self.max_enabled.toggled.connect(lambda v: self._set(max_enabled=v))
+        self.max_min, self.max_max = QDoubleSpinBox(), QDoubleSpinBox()
+        for w, key in ((self.max_min, "max_min"), (self.max_max, "max_max")):
+            w.setRange(1, 3600)
+            w.setDecimals(0)
+            w.setSuffix(" s")
+            w.setValue(DEFAULTS[key])
+            w.editingFinished.connect(self._set_range)
+        self.max_min.setToolTip("Minimum play time per clip")
+        self.max_max.setToolTip("Maximum play time per clip")
+        self.skip = QPushButton(icon("next"), " Skip")
+        self.skip.setToolTip("Fade to the next random clip now")
+        self.skip.clicked.connect(lambda: self.item and self.session.media.request_action(self.item.uid, "skip"))
+        self.pause = QPushButton(icon("pause"), " Pause")
+        self.pause.setCheckable(True)
+        self.pause.setToolTip("Pause / resume the folder player (all clips that use it)")
+        self.pause.toggled.connect(lambda v: self._set(paused=v))
+        rng = QHBoxLayout()
+        rng.setContentsMargins(0, 0, 0, 0)
+        rng.addWidget(self.max_enabled)
+        rng.addWidget(self.max_min, 1)
+        rng.addWidget(QLabel("–"))
+        rng.addWidget(self.max_max, 1)
+        buttons = QHBoxLayout()
+        buttons.setContentsMargins(0, 0, 0, 0)
+        buttons.addWidget(self.skip, 1)
+        buttons.addWidget(self.pause, 1)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(4)
+        lay.addWidget(self.status)
+        lay.addWidget(self.crossfade)
+        lay.addWidget(self.random_start)
+        lay.addLayout(rng)
+        lay.addLayout(buttons)
+        hint = QLabel("Sound is always muted. Broken files are skipped (see the log).")
+        hint.setObjectName("dim")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+        from lumina.inputs.folder import EVENTS
+        EVENTS.changed.connect(lambda _key: self.refresh_status())
+        session.media.options_changed.connect(lambda uid: self.item and uid == self.item.uid and self.sync())
+
+    def set_item(self, item) -> None:
+        self.item = item
+        self.crossfade.address = f"media:{item.uid}:crossfade" if item else None
+        self.sync()
+
+    def _set(self, **options) -> None:
+        if self.item is not None:
+            self.session.media.set_options(self.item.uid, **options)
+
+    def _set_range(self) -> None:
+        lo, hi = self.max_min.value(), self.max_max.value()
+        if hi < lo:
+            hi = lo
+            self.max_max.setValue(hi)
+        self._set(max_min=lo, max_max=hi)
+
+    def sync(self) -> None:
+        from lumina.inputs.folder import normalize_options
+        if self.item is None:
+            return
+        o = normalize_options(self.item.options)
+        self.crossfade.setValue(o["crossfade"])
+        for w, v in ((self.random_start, o["random_start"]), (self.max_enabled, o["max_enabled"]),
+                     (self.pause, o["paused"])):
+            w.blockSignals(True)
+            w.setChecked(v)
+            w.blockSignals(False)
+        for w, key in ((self.max_min, "max_min"), (self.max_max, "max_max")):
+            if not w.hasFocus():
+                w.blockSignals(True)
+                w.setValue(o[key])
+                w.blockSignals(False)
+        self.max_min.setEnabled(o["max_enabled"])
+        self.max_max.setEnabled(o["max_enabled"])
+        self.refresh_status()
+
+    def capture(self):
+        if self.item is None:
+            return None
+        from lumina.inputs.live import HUB
+        return HUB.capture(f"{self.item.kind}:{self.item.device}")
+
+    def refresh_status(self) -> None:
+        if self.item is None:
+            return
+        cap = self.capture()
+        text = cap.status_text() if cap is not None else "not in use (starts when a clip plays it)"
+        self.status.setText(f"{self.item.device}\n{text}")
 
 
 def param_widget(spec: ParamSpec, value, on_change, address: str | None = None) -> QWidget:
@@ -101,6 +214,7 @@ class EffectCard(QFrame):
     """One effect of a chain. `target` is the Clip (anything with the effect-chain API)."""
 
     bpm_getter = None   # set by the inspector: returns the current BPM (strobe warning)
+    live_getter = None  # set by the inspector: live_getter(target) -> True if its source is a live input
 
     def __init__(self, target, inst: EffectInstance, parent=None):
         super().__init__(parent)
@@ -156,6 +270,15 @@ class EffectCard(QFrame):
                                  lambda v, n=spec.name: self._changed(n, v), f"fx:{inst.uid}:{spec.name}")
                 self._widgets[spec.name] = w
                 body.addWidget(w)
+            self.matte_status = None
+            if definition.matte:
+                from lumina.ai.matting import MATTING
+                self.matte_status = QLabel()
+                self.matte_status.setWordWrap(True)
+                self.matte_status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+                body.addWidget(self.matte_status)
+                MATTING.events.changed.connect(self._update_matte_status)
+                self._update_matte_status()
             body.addWidget(self.warning)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(6, 4, 6, 6)
@@ -167,6 +290,16 @@ class EffectCard(QFrame):
     def _changed(self, name, value):
         self.target.set_effect_value(self.inst.uid, name, value)
         self._check_warning()
+
+    def _update_matte_status(self):
+        from lumina.ai.matting import ERROR, MATTING, NO_MODEL
+        live = EffectCard.live_getter is None or EffectCard.live_getter(self.target)
+        text = f"Model: {MATTING.status_text()}" if live else \
+            "No effect here: works in the effect chain of clips with a live input (camera, GoPro, NDI, folder player)."
+        bad = not live or MATTING.state in (ERROR, NO_MODEL)
+        if text != self.matte_status.text():
+            self.matte_status.setText(text)
+            self.matte_status.setStyleSheet(f"color: {theme.WARN};" if bad else "")
 
     def _check_warning(self):
         """Photosensitivity warning for fast strobing."""
@@ -374,6 +507,12 @@ class InspectorPanel(QWidget):
         self._mix_watched = None
         EffectCard.bpm_getter = lambda: self.session.clock.bpm
 
+        def is_live(target) -> bool:
+            item = self.session.media.get(getattr(target, "media_id", None))
+            return item is not None and item.is_live
+
+        EffectCard.live_getter = is_live
+
         # --- clip section
         self.title = QLabel("No clip selected")
         self.title.setObjectName("title")
@@ -494,10 +633,14 @@ class InspectorPanel(QWidget):
         self.sec_playback.add_layout(pb)
         self.sec_transition = CollapsibleSection("Layer transition", "inspector.transition")
         self.sec_transition.add_layout(lt)
+        self.folder_panel = FolderPlayerPanel(self.session)
+        self.sec_folder = CollapsibleSection("Folder player", "inspector.folder")
+        self.sec_folder.add_widget(self.folder_panel)
+        self.sec_folder.setVisible(False)
         self.sec_master = CollapsibleSection("Composition effects", "inspector.master", expanded=False)
         self.sec_master.add_widget(master_hint)
         self.sec_master.add_widget(self.master_editor)
-        for w in (self.clip_head, self.sec_effects, self.sec_mix, self.sec_transform, self.sec_playback,
+        for w in (self.clip_head, self.sec_folder, self.sec_effects, self.sec_mix, self.sec_transform, self.sec_playback,
                   self.sec_transition, self.sec_master):
             cl.addWidget(w)
         cl.addStretch(1)
@@ -583,7 +726,8 @@ class InspectorPanel(QWidget):
         self.source.blockSignals(True)
         self.source.clear()
         for item in self.session.media:
-            prefix = {"camera": "CAM · ", "ndi": "NDI · ", "gopro": "GoPro · ", "image": "IMG · "}.get(item.kind, "VID · ")
+            prefix = {"camera": "CAM · ", "ndi": "NDI · ", "gopro": "GoPro · ", "folder": "DIR · ",
+                      "image": "IMG · "}.get(item.kind, "VID · ")
             self.source.addItem(prefix + item.name, item.uid)
         self.source.blockSignals(False)
         self._sync_source()
@@ -598,6 +742,7 @@ class InspectorPanel(QWidget):
         c = self.clip
         deck = self.session.layers
         if c is None:
+            self._sync_folder(None)
             self.title.setText("No clip selected")
             self.subtitle.setText("Select a clip in the clip grid (Ctrl+click selects without launching).")
             return
@@ -613,6 +758,7 @@ class InspectorPanel(QWidget):
         if prop in (None, "media_id"):
             self._sync_source()
             self._update_position_scale()
+            self._sync_folder(item)
         if prop in (None, "transform"):
             for name, w in self.tf.items():
                 w.setValue(getattr(c.transform, name))
@@ -629,6 +775,12 @@ class InspectorPanel(QWidget):
                 w.blockSignals(True)
                 w.setChecked(v)
                 w.blockSignals(False)
+
+    def _sync_folder(self, item) -> None:
+        folder = item if item is not None and item.kind == "folder" else None
+        self.sec_folder.setVisible(folder is not None)
+        if folder is not self.folder_panel.item:
+            self.folder_panel.set_item(folder)
 
     def _on_layer_changed(self, prop: str | None = None):
         l = self.layer
