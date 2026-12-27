@@ -117,6 +117,7 @@ Widget in `lumina/ui/` anlegen, im `MainWindow` per `_add_dock(...)` registriere
   oder mit D3D11-GL-Interop (kein Rücklesen) – wäre der nächste größere Performance-Schritt.
 - Ein Codec-Wechsel nach HAP/DXV auf der Wiedergabeseite (GPU-dekomprimierbare Formate) würde die CPU-Grenze bei
   vielen gleichzeitigen Videos deutlich anheben.
+- Person Cutout: Modell und Rendern teilen sich die GPU. Ein Absturz im Grafiktreiber beendet auch Lumina (kein eigener Prozess).
 - Slide-Effekt: Ändern der Geschwindigkeit während des Laufens springt (Position = Zeit × Geschwindigkeit).
 - Kanten-Softness (Edge Blending) und Bezier-Kanten für Mapping-Flächen sind noch nicht umgesetzt.
 - Mehrere unabhängige Beamer-Outputs mit eigenem Mapping (siehe Rezept oben); NDI-Outs gibt es bereits beliebig viele.

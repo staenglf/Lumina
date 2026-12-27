@@ -1,6 +1,6 @@
 LUMINA – PROJEKTSTAND & ÜBERGABE
 =================================
-Stand: 14.12.2026 · App-Version 0.2.0 · Projektformat v2
+Stand: 27.12.2026 · App-Version 0.2.0 · Projektformat v2
 Projektordner: C:\Users\felix\Documents\ClaudeProject\Mixer
 
 Diese Datei fasst alles zusammen, was man braucht, um beim nächsten Mal direkt weiterzuarbeiten.
@@ -21,7 +21,9 @@ Kein System-Python! Immer die venv benutzen:
     uv pip install --python .venv\Scripts\python.exe <paket>
 
 Starten:              .venv\Scripts\python.exe main.py
-Tests (90 Stück):     .venv\Scripts\python.exe -m pytest tests -q            (~40 s, alle grün)
+Tests (150 Stück):    .venv\Scripts\python.exe -m pytest tests -q            (~110 s, alle grün)
+Dauertest:            .venv\Scripts\python.exe -u tools\soak_test.py --hours 4 --out <ordner>
+                      (Exit 0 = PASS; soak.csv + report.txt; --tracemalloc, LUMINA_GL_TRACK=1 für Textur-Herkunft)
 Testmedien erzeugen:  .venv\Scripts\python.exe tools\make_test_media.py      (einmalig → testmedia\)
 GUI-Smoke-Test:       .venv\Scripts\python.exe tools\smoke_test.py 20 <ausgabeordner>
 Lint:                 .venv\Scripts\ruff.exe check <dateien> --select F
@@ -109,6 +111,45 @@ P2 Mischen
   - GoPro (WLAN) als Live-Quelle (lumina/inputs/gopro.py, Kind "gopro"): Open GoPro HTTP API, Keep-alive,
     Status connecting/live/signal lost + Akku, Auto-Reconnect, PyAV-Empfang UDP 8554 ohne Puffer,
     verwirft Frames bei Rückstand. Tests mit Fake-Kamera (tests/fake_gopro.py), Diagnose: tools/gopro_probe.py.
+  - Folder Player (lumina/inputs/folder.py, Kind "folder", device = Ordnerpfad): Live-Quelle über den LiveHub
+    (ein Ordner = eine Instanz = ein Decoder, egal wie viele Zellen). Worker-Thread scannt rekursiv alle 5 s
+    (neue Dateien erst, wenn sie sich zwischen zwei Scans nicht mehr ändern) und lädt den nächsten Clip vor
+    (VideoFileSource ohne Audio, Seek auf Einstiegspunkt, wartet auf ersten Frame). Renderer zieht Frames
+    (latest(), einmal pro Tick). Shuffle-Bag ohne direkte Wiederholung. Einstellungen in MediaItem.options
+    (crossfade, random_start, max_enabled/max_min/max_max, paused), Skip über MediaLibrary.request_action.
+    Crossfade auf der GPU: FrameData.mix_from/mix, _Planes.aux, Ausgangsclip aspect-fit darunter.
+    Defekte Dateien: Log + gesperrt bis mtime/size sich ändern. Inspector-Abschnitt "Folder player",
+    MIDI/OSC-Ziele media:<uid>:skip|paused|crossfade, Selbsttest-Check. Tests: tests/test_folder.py.
+    Überblendung rechnet vormultipliziert über transparent: Alpha-Clips bleiben durchsichtig, keine schwarzen Balken.
+  - Videos mit Alphakanal: HAP Alpha (empfohlen), ProRes 4444, QuickTime Animation, VP8/VP9-WebM. VP8/VP9 mit
+    Metadatum alpha_mode=1 laufen über libvpx (video_source.py alpha_decoder), da FFmpegs eigene Decoder das
+    Alpha verwerfen. Straight Alpha exportieren (nicht premultiplied). Tests: tests/test_alpha.py.
+  - Showbetrieb:
+    * Statusleiste: fps · Render-ms · RAM; rot unter 85 % Ziel-fps; Tooltip mit Private/Peak-RAM, GL-Texturen/FBOs,
+      Threads, Handles, Audio, Autosave (core/sysinfo.py, Zähler gl.LIVE).
+    * Flash Guard (render/flash_guard.py): GPU-Luminanz (R16F-Mipmap, Gesamtbild + 4 Viertel), max. 6 Hell/Dunkel-
+      Wechsel pro 1,1 s (= 3 Blitze/s), sonst Mischung mit vorigem Bild in linearem Licht. Läuft nach Master-FX
+      und (nur mit Mapping) nach dem Output. Schalter im Edit-Menü, im Projekt unter "safety" gespeichert.
+    * Auto-Reconnect: Kamera-Watchdog (camera.py, 500 ms, Gerätewechsel-Signal), Audio-Out-Watchdog im Audio-
+      Thread, Analyzer-Input-Watchdog (Fallback auf Standardgerät). Achtung: QAudio-Fehler per .name vergleichen.
+    * Standby-Sperre: core/power.py (PowerSetRequest + Fallback SetThreadExecutionState + SC_SCREENSAVE-Filter).
+    * Autosave: project/autosave.py → %APPDATA%\Lumina\last_state.lumina (3 s nach Änderung, alle 30 s, beim
+      Beenden; atomar). Start ohne Projekt-Argument lädt den letzten Zustand (--no-restore schaltet ab).
+    * Lecks behoben: Aux-Texturen beim Crossfade mit Größenwechsel, ctypes-Klassen pro Aufruf (sysinfo),
+      Layer-Caches; PlaybackManager öffnet neue Quellen vor dem Schließen alter (Live-Eingänge laufen durch).
+    * Kamera-Thread (camera.py): QCamera/Session/Watchdog leben in einem eigenen QThread (run_in_camera_thread);
+      QCamera.start/stop blockieren sonst 100–400 ms den GUI-Thread. shutdown_camera_thread() in Services.shutdown.
+    * LiveHub-Linger (live.py): register_kind(..., linger_s) – Kamera + Ordner laufen 20 s nach dem letzten
+      Clip weiter (GoPro/NDI 0 s). HUB.running() = benutzt, HUB.idle() = nachlaufend; gelöschte Items stoppen
+      sofort (PlaybackManager._stop_orphaned_live_inputs).
+    * Shader-Vorkompilierung (engine._prewarm_one): 3 s nach Start ein Effekt pro Frame mit freier Zeit.
+    * Logging asynchron (core/logging_setup.py: QueueHandler + QueueListener, atexit stop_logging) – einzelne
+      Log-Schreibzugriffe blockierten im Dauertest den GUI-Thread > 120 ms.
+    * 4-h-Dauertest 23./24.12.2026: PASS (private +20 MB/h, Texturen/FBOs/Handles/Threads flach,
+      fps Ø 29,9, min. Sample 27,6; 78 Ruckler > 150 ms in 4 h, meist ~200 ms bei Spaltenstart).
+    * Soak-Test läuft in app.exec() (nicht processEvents: deleteLater liefe nie → falsche Lecks) und beendet mit
+      app.exit (quit() schließt in Qt 6 die Fenster → Speichern-Dialog). Ruckler-Analyse: Stall-Sampler-Thread.
+      Mit --tracemalloc sind fps/Renderzeit stark verfälscht (nur für Leck-Suche).
   - Ressourcen: Grid zeigt Standbilder (Snapshot beim Clip-Start, Effekte darauf), Quellenleiste ein
     Standbild pro Video, Kameras als "Cam" - keine Livebilder/Animationen in der UI.
   - Performance (Output-Panel, App-weit in QSettings, lumina/core/performance.py): Renderrate
@@ -128,11 +169,17 @@ P3 NDI / MIDI / OSC
   - OSC In Port 7000, Out 127.0.0.1:7001; feste /lumina/...-Adressen + frei lernbar (Liste in docs\EXTENSIONS.md).
 P4 Sync & Modulation
   - BPM manuell/Tap/÷2/×2/Resync; Audio-Bänder; Modulatoren (add/range, gain, smoothing, invert, division, phase).
-P5 Effekte: 49 Stück (neu: Gradient Map, Noise Bands; Edge/Displace/Trails erweitert;
+P5 Effekte: 50 Stück (neu: Gradient Map, Noise Bands; Edge/Displace/Trails erweitert;
     mitgelieferte RazziaCam-Presets aus TouchDesigner), inkl. Chroma Key, Auto Mask, Mask/Crop, Levels, Exposure, Thermal, LUT (.cube), LoRez,
     PointGrid, Dots, PolkaDot, Trails, Delay RGB, Strobe (Warnung > 3 Hz, globales Limit Standard 3 Hz),
     Shift RGB, Shift Glitch, Displace, Distortion, Wave Warp, Goo, Twisted, Mirror, Kaleidoscope, Tile, Slide,
     Tunnel, Stingy Sphere, Transform.
+    Person Cutout (nur Live-Quellen): lumina/ai/matting.py (RVM MobileNetV3 fp16, ONNX + DirectML, eigener Thread,
+    nur neuestes Bild, Bild+Maske als Paar, Neustart nach Fehlern). Modell NICHT im Build (GPL-3.0) →
+    tools\get_matting_model.py bzw. %APPDATA%\Lumina\models. Engine: _matte_requests, _smoothed_matte, share_key "#matte".
+    Gemessen: 848x480 ~57 ms / 17 Masken/s neben 30 fps Rendern; erster Lauf bis ~40 s (Shader), je Eingangsgröße einmal,
+    daher feste INPUT_SIZES. Dunkle Bilder werden nur für das Netz aufgehellt (lift_gain).
+    Alpha-Korrektur: Edge, RGB Split, Shift RGB, Shift Glitch, Displace, Delay RGB, Trails gewichten mit Alpha.
 P6 Recording: Composition/Output/Layer gleichzeitig; MP4/MOV/MKV H.264 (Auto: QSV/NVENC/AMF, sonst x264),
     ProRes 422/HQ, HAP; Audio AAC; Pause/Stop; Encoder werden vor Aufnahmebeginn geöffnet ("starting").
 P7 Kompatibilität: v1-Projekte werden migriert (jeder alte Layer → Clip in Spalte 1); Test mit echter
@@ -191,6 +238,8 @@ Hinweis: der erste fps-Messwert nach Start ist durch Shader-Kompilierung verfäl
 - Kein globales Undo (nur Mapping hat Undo/Redo).
 - Mapping: kein Edge Blending, keine Bezier-Kanten; nur ein Beamer-Output mit Mapping.
 - NDI Out sendet BGRA (UYVY wäre halbe Bandbreite – mögliche Optimierung).
+- Spaltenstart mit mehreren 1080p-Videos: einzelne Frames bis ~200–300 ms (Decoder füllen gleichzeitig
+  ihre Puffer, GIL/CPU-Konkurrenz auf dem Laptop); Durchschnitt bleibt bei 30 fps.
 
 
 9. IDEEN FÜR DIE NÄCHSTEN SCHRITTE
@@ -210,11 +259,16 @@ Hinweis: der erste fps-Messwert nach Start ist durch Shader-Kompilierung verfäl
 conftest.py           qapp + session-weites "services"-Fixture; pump(services, sekunden) verarbeitet Events
 test_formats/playback/render/models/mapping_editor   Basis aus 0.1
 test_clips.py         Clip-Grid, Transitions, Crossfader, Transform
-test_effects.py       alle 49 Effekte kompilieren/rendern, Chroma Key, LUT, Strobe-Limit, Trails/Delay
+test_effects.py       alle 50 Effekte kompilieren/rendern, Chroma Key, LUT, Strobe-Limit, Trails/Delay
 test_control.py       Audio-Bänder, Onset, Modulation, MIDI-Learn, OSC In/Out, Persistenz
 test_recording.py     H.264 (x264 + QSV) mit Pause, MKV skaliert, ProRes, Audio, Farb-/Orientierungstest NV12
 test_ui.py            Grid-Klicks/Tasten, Gizmo, Regler-Kontextmenü + Learn
-test_live.py          Webcam geteilt (Refcount) + NDI-Loopback (braucht Kamera/NDI-Runtime)
+test_live.py          Webcam geteilt (Refcount), Kamera-Reconnect + NDI-Loopback (braucht Kamera/NDI-Runtime)
+test_folder.py        Folder Player (Scan, Shuffle, defekte Dateien, Crossfade, Textur-Leck-Regression)
+test_alpha.py         Alpha-Videos (VP8/VP9/ProRes 4444/qtrle), Folder-Überblendung transparent, Blur ohne Saum
+test_matting.py       Person Cutout (Paare, Ausfall, Modi) + Alpha-Prüfung aller Effekte; Referenz-Shader in tests\data
+test_flash_guard.py   10-Hz-Strobe wird begrenzt, 2 Hz und normales Material unverändert
+test_audio_reconnect.py / test_show_safety.py   Audio-Watchdogs, Autosave/Restore, Standby-Sperre, Statusleiste
 test_compat.py        lädt echtes v0.1-Projekt, rendert, speichert als v2, lädt neu
 Hinweis: Die Backup-Kopie der alten Version 0.1 lag nur temporär im Scratchpad und ist ggf. weg;
 die v1-Testdatei in tests\data\ bleibt erhalten.

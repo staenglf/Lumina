@@ -11,7 +11,7 @@ from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (QAbstractItemView, QFileDialog, QLineEdit, QListView, QMenu, QSlider,
                                QStyle, QStyledItemDelegate, QVBoxLayout, QWidget)
 
-from lumina.media.item import CAMERA, GOPRO, NDI
+from lumina.media.item import CAMERA, FOLDER, GOPRO, NDI
 from lumina.media.library import MediaLibrary
 from lumina.media.probe import file_dialog_filter
 from lumina.media.thumbnails import ThumbnailService
@@ -24,12 +24,12 @@ UID_ROLE = Qt.ItemDataRole.UserRole + 1
 
 def live_label(item) -> str:
     """Placeholder text for live inputs (no picture: a live preview would cost a decode per frame)."""
-    return {CAMERA: "Cam", NDI: "NDI", GOPRO: "GoPro"}.get(item.kind, "Live")
+    return {CAMERA: "Cam", NDI: "NDI", GOPRO: "GoPro", FOLDER: "Folder"}.get(item.kind, "Live")
 
 
 def live_status(item, short: bool = False) -> str:
-    """Connection status of a GoPro (empty for other inputs); "not in use" while no clip plays it."""
-    if item.kind != GOPRO:
+    """Status of a camera / GoPro / folder player (empty for NDI); "not in use" while no clip plays it."""
+    if item.kind not in (CAMERA, GOPRO, FOLDER):
         return ""
     from lumina.inputs.live import HUB
     cap = HUB.capture(f"{item.kind}:{item.device}")
@@ -44,8 +44,17 @@ def media_ids_from_mime(mime: QMimeData) -> list[str]:
     return []
 
 
+def choose_folder_player(library: MediaLibrary, parent=None):
+    """Ask for a folder and add a folder player for it (or return the existing one). None if cancelled."""
+    folder = QFileDialog.getExistingDirectory(parent, "Folder Player: choose a folder with videos")
+    if not folder:
+        return None
+    folder = os.path.normpath(folder)
+    return library.add_live(FOLDER, folder, os.path.basename(folder) or folder)
+
+
 def fill_live_input_menu(menu: QMenu, library: MediaLibrary, on_chosen=None) -> None:
-    """Cameras / capture devices and NDI sources. Choosing one adds it to the library."""
+    """Cameras / capture devices, folder player and NDI sources. Choosing one adds it to the library."""
     from lumina.inputs.camera import list_cameras
     from lumina.ndi.lib import DOWNLOAD_URL, NDILib
     from lumina.ndi.receiver import NDIFinder
@@ -69,6 +78,18 @@ def fill_live_input_menu(menu: QMenu, library: MediaLibrary, on_chosen=None) -> 
     gp = menu.addAction(f"   {DISPLAY_NAME}", lambda: add(GOPRO, DEFAULT_DEVICE, DISPLAY_NAME))
     gp.setToolTip("GoPro HERO9+ over its own WLAN (connect this PC to the camera's WLAN first). "
                   "The stream starts when a clip uses it.")
+    menu.addSeparator()
+    head = menu.addAction("Video folder")
+    head.setEnabled(False)
+
+    def add_folder():
+        item = choose_folder_player(library, menu.parentWidget())
+        if item is not None and on_chosen:
+            on_chosen(item)
+
+    fp = menu.addAction("   Folder Player…", add_folder)
+    fp.setToolTip("Plays all videos of a folder (incl. subfolders) in random order, endlessly, "
+                  "with cross-fades. Settings in the inspector.")
     menu.addSeparator()
     head = menu.addAction("NDI® sources")
     head.setEnabled(False)
@@ -183,7 +204,8 @@ class MediaDelegate(QStyledItemDelegate):
         frames = [] if item.is_live else self.panel.thumbnails.frames(uid)
         if item.is_live:
             f = QFont(p.font()); f.setPointSizeF(15); f.setBold(True); p.setFont(f)
-            p.setPen(QColor({CAMERA: "#6ee06e", NDI: "#9b6dff", GOPRO: "#4fc3f7"}.get(item.kind, theme.TEXT_DIM)))
+            p.setPen(QColor({CAMERA: "#6ee06e", NDI: "#9b6dff", GOPRO: "#4fc3f7", FOLDER: "#f0b35a"}
+                            .get(item.kind, theme.TEXT_DIM)))
             p.drawText(thumb_rect, Qt.AlignmentFlag.AlignCenter, live_label(item))
             status = live_status(item, short=True)
             if status:
@@ -338,6 +360,10 @@ class LibraryPanel(QWidget):
         thumbnails.thumbnails_ready.connect(self.model.refresh)
         from lumina.inputs.gopro import EVENTS as GOPRO_EVENTS
         GOPRO_EVENTS.changed.connect(self._on_live_status)    # queued: emitted on worker threads
+        from lumina.inputs.folder import EVENTS as FOLDER_EVENTS
+        FOLDER_EVENTS.changed.connect(self._on_live_status)
+        from lumina.inputs.camera import EVENTS as CAMERA_EVENTS
+        CAMERA_EVENTS.changed.connect(self._on_live_status)
         for item in library:
             thumbnails.request(item)
 

@@ -30,6 +30,7 @@ class Session(QObject):
     modified_changed = Signal(bool)
     path_changed = Signal(str)
     composition_changed = Signal()
+    content_changed = Signal()          # any change of the show (autosave), also after it was saved
 
     def __init__(self, preset_dir: Path | None = None, parent=None):
         super().__init__(parent)
@@ -47,12 +48,14 @@ class Session(QObject):
         self.control = ControlModel(self)
         self.recording = RecordSettingsModel(self)
         self.strobe_limit_hz = 3.0     # photosensitivity safety: max flashes per second for Strobe
+        self.flash_guard = True        # limit brightness flashes of the whole picture to strobe_limit_hz
         self.composition_size: tuple[int, int] = DEFAULT_COMPOSITION_SIZE
         self.path: str | None = None
         self._modified = False
         self._loading = False
 
         self.media.item_added.connect(self._dirty)
+        self.media.options_changed.connect(self._dirty)
         self.media.item_removed.connect(self._on_media_removed)
         self.layers.layer_added.connect(self._on_layer_added)
         self.layers.layer_removed.connect(self._on_layer_removed)
@@ -83,6 +86,7 @@ class Session(QObject):
     def _dirty(self, *_):
         if not self._loading:
             self.set_modified(True)
+            self.content_changed.emit()
 
     def set_modified(self, value: bool) -> None:
         if value != self._modified:
@@ -148,6 +152,7 @@ class Session(QObject):
             self.recording.load_dict({})
             self.master_fx.clear()
             self.strobe_limit_hz = 3.0
+            self.flash_guard = True
             self.composition_size = DEFAULT_COMPOSITION_SIZE
             self.composition_changed.emit()
             self.set_path(None)

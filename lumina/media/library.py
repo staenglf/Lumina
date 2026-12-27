@@ -17,6 +17,8 @@ class MediaLibrary(QObject):
     item_added = Signal(str)
     item_removed = Signal(str)
     item_updated = Signal(str)
+    options_changed = Signal(str)           # media uid (MediaItem.options changed; also emits item_updated)
+    action_requested = Signal(str, str)     # media uid, action (e.g. "skip" for a folder player)
     cleared = Signal()
 
     def __init__(self, parent=None):
@@ -75,6 +77,22 @@ class MediaLibrary(QObject):
         self.add_item(item)
         return item
 
+    def set_options(self, uid: str, **options) -> None:
+        """Change per-input settings (MediaItem.options); engines observe item_updated."""
+        item = self._items.get(uid)
+        if item is None:
+            return
+        merged = {**item.options, **options}
+        if merged != item.options:
+            item.options = merged
+            self.options_changed.emit(uid)
+            self.item_updated.emit(uid)
+
+    def request_action(self, uid: str, action: str) -> None:
+        """One-shot command for a running input (e.g. "skip"); no state change."""
+        if uid in self._items:
+            self.action_requested.emit(uid, action)
+
     def update_item(self, uid: str, **kwargs) -> None:
         item = self._items.get(uid)
         if item is None:
@@ -100,8 +118,11 @@ class MediaLibrary(QObject):
         out = []
         for item in self._items.values():
             if item.is_live:
-                out.append({"uid": item.uid, "path": item.path, "name": item.name, "kind": item.kind,
-                            "device": item.device})
+                d = {"uid": item.uid, "path": item.path, "name": item.name, "kind": item.kind,
+                     "device": item.device}
+                if item.options:
+                    d["options"] = dict(item.options)
+                out.append(d)
                 continue
             d = {"uid": item.uid, "path": item.path, "name": item.name}
             if base_dir is not None:
@@ -119,6 +140,7 @@ class MediaLibrary(QObject):
             if entry.get("kind") in LIVE_KINDS:
                 self.add_item(MediaItem(path=entry.get("path", ""), name=entry.get("name", "Live"),
                                         kind=entry["kind"], device=entry.get("device", ""),
+                                        options=dict(entry.get("options") or {}),
                                         uid=entry.get("uid") or MediaItem.__dataclass_fields__["uid"].default_factory()))
                 continue
             candidates = []

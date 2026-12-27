@@ -11,6 +11,9 @@ runs one 2048-point FFT at most every 10 ms and returns, all in 0..1:
 
 Levels are dB-scaled; with auto gain every band is normalised to its recent
 peak (slow decay), so quiet and loud material both use the full range.
+
+Show safety: a watchdog reopens the input device when it disappears, fails or stops delivering samples,
+and switches back to the chosen device when it is plugged in again (meanwhile the default input is used).
 """
 
 from __future__ import annotations
@@ -26,6 +29,8 @@ from PySide6.QtCore import QObject, QTimer, Signal
 log = logging.getLogger(__name__)
 
 FFT_SIZE = 2048
+DEVICE_SILENT_S = 2.0     # an open input delivers no samples for this long -> reopen
+DEVICE_RETRY_S = 2.0
 BANDS = ("bass", "mid", "high", "volume")
 INTERNAL = "internal"
 DEVICE = "device"
@@ -103,6 +108,16 @@ class AudioAnalyzer(QObject):
         self._timer = QTimer(self)
         self._timer.setInterval(10)
         self._timer.timeout.connect(self._read_device)
+        self._watchdog = QTimer(self)
+        self._watchdog.setInterval(500)
+        self._watchdog.timeout.connect(self._check_device)
+        self._devices = None
+        self._device_id = b""
+        self._using_fallback = False
+        self._last_data = 0.0
+        self._next_retry = 0.0
+        self._was_open = False
+        self.reconnects = 0
         model.changed.connect(self.apply)
 
     # --- configuration -----------------------------------------------------
@@ -112,10 +127,20 @@ class AudioAnalyzer(QObject):
         if self.audio_engine is not None:
             self.audio_engine.analysis_tap = self.feed if s.source == INTERNAL else None
         if s.source == INTERNAL:
+            self._watchdog.stop()
             self.sample_rate = 48000
             self._set_status("internal mix" if self.audio_engine is not None else "internal mix (audio disabled)")
         else:
+            self._was_open = False
             self._start_device(s.device)
+            if self._devices is None:
+                try:
+                    from PySide6.QtMultimedia import QMediaDevices
+                    self._devices = QMediaDevices(self)
+                    self._devices.audioInputsChanged.connect(self._check_device)
+                except ImportError:
+                    pass
+            self._watchdog.start()
 
     def _set_status(self, text: str) -> None:
         self.status = text
@@ -138,10 +163,11 @@ class AudioAnalyzer(QObject):
             return
         devices = QMediaDevices.audioInputs()
         dev = next((d for d in devices if bytes(d.id()).hex() == device_id or d.description() == device_id), None)
+        self._using_fallback = dev is None and bool(device_id)
         if dev is None:
             dev = QMediaDevices.defaultAudioInput()
         if dev is None or dev.isNull():
-            self._set_status("no audio input device")
+            self._set_status("no audio input device – retrying")
             return
         fmt = QAudioFormat()
         fmt.setSampleRate(48000)
@@ -159,7 +185,14 @@ class AudioAnalyzer(QObject):
             self._source = None
             return
         self._timer.start()
-        self._set_status(f"input: {dev.description()}")
+        self._device_id = bytes(dev.id())
+        self._last_data = time.monotonic()
+        if self._was_open:
+            self.reconnects += 1
+            log.info("Audio analysis input reconnected: %s", dev.description())
+        self._was_open = True
+        self._set_status(f"input: {dev.description()}"
+                         + (" (chosen device missing – using default)" if self._using_fallback else ""))
         log.info("Audio analysis input: %s (%d Hz, %d ch)", dev.description(), self.sample_rate, fmt.channelCount())
 
     def _stop_device(self) -> None:
@@ -175,6 +208,7 @@ class AudioAnalyzer(QObject):
         data = bytes(self._io.readAll())
         if not data:
             return
+        self._last_data = time.monotonic()
         from PySide6.QtMultimedia import QAudioFormat
         f = self._fmt.sampleFormat()
         if f == QAudioFormat.SampleFormat.Float:
@@ -189,7 +223,44 @@ class AudioAnalyzer(QObject):
         n = len(arr) // ch * ch
         self.feed(arr[:n].reshape(-1, ch))
 
+    def _check_device(self) -> None:
+        """Watchdog for the input device (GUI thread)."""
+        s = self.model.settings
+        if s.source == INTERNAL:
+            return
+        try:
+            from PySide6.QtMultimedia import QMediaDevices
+            now = time.monotonic()
+            if self._source is None:
+                if now >= self._next_retry:
+                    self._start_device(s.device)
+                    if self._source is None:
+                        self._next_retry = now + DEVICE_RETRY_S
+                return
+            inputs = QMediaDevices.audioInputs()
+            reason = None
+            if self._source.error().name not in ("NoError", "UnderrunError"):   # enum type differs by Qt version
+                reason = f"device error ({self._source.error().name})"
+            elif self._source.state().name == "StoppedState":
+                reason = "device stopped"
+            elif not any(bytes(d.id()) == self._device_id for d in inputs):
+                reason = "device disconnected"
+            elif self._using_fallback and any(bytes(d.id()).hex() == s.device or d.description() == s.device
+                                              for d in inputs):
+                reason = "chosen device is back"
+            elif now - self._last_data > DEVICE_SILENT_S:
+                reason = "no samples"
+            if reason:
+                log.warning("Audio analysis input: %s – reopening", reason)
+                self._stop_device()
+                self._start_device(s.device)
+                if self._source is None:
+                    self._next_retry = now + DEVICE_RETRY_S
+        except Exception:  # noqa: BLE001
+            log.exception("audio input watchdog failed")
+
     def shutdown(self) -> None:
+        self._watchdog.stop()
         self._stop_device()
         if self.audio_engine is not None:
             self.audio_engine.analysis_tap = None

@@ -6,5 +6,7 @@ PyOpenGL==4.0.0
 PyOpenGL-accelerate==4.0.0   # C speedups for PyOpenGL (optional but recommended)
 python-rtmidi==1.5.8         # MIDI input (Windows MM / CoreMIDI / ALSA)
 python-osc==1.10.3           # OSC input/output (UDP)
+onnxruntime-directml==1.24.4 # Person Cutout: neural network inference on any DirectX 12 GPU (the model is a separate
+                             # file, see tools/get_matting_model.py)
 # NDI: no Python package needed. Lumina loads the NDI 6 runtime DLL via ctypes
 # (install "NDI Tools"/"NDI Runtime", see docs/EXTENSIONS.md).

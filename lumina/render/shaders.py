@@ -33,10 +33,12 @@ uniform sampler2D u_tex1;
 uniform sampler2D u_tex2;
 uniform vec4 u_coef;          // y_scale, r_v, g_u, g_v
 uniform vec2 u_coef2;         // b_u, y_offset
+uniform int u_premul;         // 1 = premultiplied output (cross-fades, see UNPREMULTIPLY_FS)
 void main() {
     if (u_mode == 0 || u_mode == 3) {
         fragColor = texture(u_tex0, v_uv);
         if (u_mode == 3) fragColor.a = 1.0;
+        if (u_premul == 1) fragColor.rgb *= fragColor.a;
         return;
     }
     float y = (texture(u_tex0, v_uv).r - u_coef2.y) * u_coef.x;
@@ -51,6 +53,17 @@ void main() {
     }
     vec3 rgb = vec3(y + u_coef.y * v, y + u_coef.z * u + u_coef.w * v, y + u_coef2.x * u);
     fragColor = vec4(clamp(rgb, 0.0, 1.0), 1.0);
+}
+"""
+
+# Back to straight alpha after a premultiplied cross-fade.
+UNPREMULTIPLY_FS = """#version 330 core
+in vec2 v_uv;
+out vec4 fragColor;
+uniform sampler2D u_tex;
+void main() {
+    vec4 c = texture(u_tex, v_uv);
+    fragColor = c.a > 1e-5 ? vec4(min(c.rgb / c.a, 1.0), c.a) : vec4(0.0);
 }
 """
 
@@ -253,6 +266,17 @@ uniform vec4 u_audio;         // bass, mids, highs, volume (0..1, audio analysis
 uniform float u_rand;         // new random value every frame
 uniform float u_rate;         // frame length relative to 60 fps (2.0 at 30 fps): scale per-frame steps
 uniform sampler2D u_prev;     // feedback effects: this effect's previous output
+uniform sampler2D u_matte;    // matte effects: person mask (red channel)
+uniform int u_matte_state;    // 0 = not available here, 1 = valid, 2 = model delivers nothing
+// Textures hold straight alpha: the colour of transparent pixels is hidden, not gone (a cut-out background).
+// Effects that combine several pixels must weight them by alpha, otherwise that background reappears.
+vec4 premul(vec4 c) { return vec4(c.rgb * c.a, c.a); }
+vec4 unpremul(vec4 c) { return c.a > 1e-5 ? vec4(c.rgb / c.a, c.a) : vec4(0.0); }
+// one colour channel from each of three samples; visible wherever one of them (or `base`) is
+vec4 merge_rgb(vec4 r, vec4 g, vec4 b, float base) {
+    float a = max(base, max(r.a, max(g.a, b.a)));
+    return unpremul(vec4(r.r * r.a, g.g * g.a, b.b * b.a, a));
+}
 float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 vec3 rgb2hsv(vec3 c) {
     vec4 K = vec4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
@@ -275,6 +299,25 @@ float hash12(vec2 p) {
 """
 
 _GLSL_TYPES = {FLOAT: "float", INT: "int", BOOL: "int", CHOICE: "int", COLOR: "vec3", FILE: "sampler2D"}
+
+
+# Temporal smoothing of a person mask (runs once per new mask, see RenderEngine._smoothed_matte).
+MATTE_SMOOTH_FS = """#version 330 core
+in vec2 v_uv;
+out vec4 fragColor;
+uniform sampler2D u_tex;
+uniform sampler2D u_prev;
+uniform float u_keep;
+void main() {
+    float m = texture(u_tex, v_uv).r;
+    // never read u_prev on the first mask: it is uninitialised memory, and 0.0 * NaN is NaN for good
+    if (u_keep > 0.0) {
+        float p = texture(u_prev, v_uv).r;
+        if (p >= 0.0 && p <= 1.0) m = mix(m, p, u_keep);
+    }
+    fragColor = vec4(m, 0.0, 0.0, 1.0);
+}
+"""
 
 
 def effect_fragment_source(defn: EffectDefinition) -> str:

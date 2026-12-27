@@ -7,11 +7,11 @@ Lumina ist eine modulare Echtzeit-Videomixer- und Projection-Mapping-Software f�
 
 | Bereich | Umfang |
 |---|---|
-| **Media Library** | Import einzeln/mehrfach/Ordner/Drag & Drop · Standbild-Thumbnails · Suche · MP4, MOV, AVI, MKV, WebM, PNG, JPG, GIF, WebP (inkl. animiert) · **Webcams, USB-Kameras, Capture-Cards, NDI-Quellen, GoPro (WLAN)** als Live-Eingänge |
+| **Media Library** | Import einzeln/mehrfach/Ordner/Drag & Drop · Standbild-Thumbnails · Suche · MP4, MOV, AVI, MKV, WebM, PNG, JPG, GIF, WebP (inkl. animiert) · **Webcams, USB-Kameras, Capture-Cards, NDI-Quellen, GoPro (WLAN), Folder Player** als Live-Eingänge |
 | **Clip-Grid** | Resolume-artiges Raster aus Layern × Spalten · Live-Vorschau, Badges (Typ, FX, aktiv) · Spalten starten · Clips verschieben/kopieren/duplizieren/löschen per Drag & Drop und Tastatur · Zellgröße einstellbar |
 | **Mixer / Layer** | Opacity, Blend Modes (Normal, Add, Multiply, Screen, Overlay, Difference, Lighten, Darken, Negate, Exclusion) pro Layer und optional pro Clip · Lautstärke/Mute · Transitions (Cut, Crossfade, Fade to Black/White, Dissolve) mit Dauer · **A/B-Crossfader** |
 | **Transform** | Position, Skalierung (uniform/X/Y), Rotation, Anker pro Clip · Regler + Zahlenfelder · Maus-Gizmo in der Vorschau |
-| **Effects** | **47 GPU-Effekte** (Farbe, Key & Mask, LUT-Import, Stylize, Feedback/Zeit, Glitch, Distort, Geometrie, Strobe mit Sicherheitslimit) · verkettbar · Presets · Plugin-Effekte |
+| **Effects** | **50 GPU-Effekte** (Farbe, Key & Mask, LUT-Import, Stylize, Feedback/Zeit, Glitch, Distort, Geometrie, Strobe mit Sicherheitslimit) · verkettbar · Presets · Plugin-Effekte |
 | **Sync & Modulation** | BPM-Clock (manuell, Tap, ÷2/×2, Resync) · Audio-FFT (Bass/Mitten/Höhen/Lautstärke/Beat) aus Mix oder Eingangsgerät · LFOs · jeder Parameter modulierbar (Stärke, Min/Max, Glättung, Invert) |
 | **Steuerung** | MIDI (Learn, Fader/Knöpfe/Noten, Toggle/Trigger) · OSC In/Out mit festen und frei lernbaren Adressen |
 | **NDI** | NDI In (Discovery, mehrere Layer teilen einen Empfänger) · beliebig viele NDI Outs (Komposition, Beamer-Ausgang oder Layer; Name, Auflösung, FPS) |
@@ -79,6 +79,82 @@ Latenz: Lumina puffert nicht und zeigt immer das neueste Bild; hinkt die Dekodie
 Zwischenbilder verworfen, bis sie aufgeholt hat. Gemessen mit simuliertem Stream: ~0,1 s vom Bild bis
 Lumina, ohne Drift. Dazu kommt die Verzögerung der Kamera selbst.
 
+## Person Cutout (Person freistellen)
+
+*Add Effect → Key & Mask → Person Cutout* stellt Personen in **Live-Quellen** (GoPro, Kamera, NDI, Folder Player)
+per neuronalem Netz frei. Der Hintergrund wird transparent, alle folgenden Effekte wirken nur auf die Person.
+
+1. **Einmalig das Modell installieren** (nicht enthalten, Lizenz GPL-3.0):
+   `.venv\Scripts\python.exe tools\get_matting_model.py`. Auf PCs ohne Python die Datei
+   `rvm_mobilenetv3_fp16.onnx` nach `%APPDATA%\Lumina\models` kopieren.
+2. Den Effekt **an den Anfang** der Kette setzen: Die Maske gehört zum unverzerrten Kamerabild.
+3. **Vor dem Auftritt einmal starten.** Der allererste Lauf bereitet das Modell vor (bis ca. 1 Minute); solange gilt
+   *On Failure*. Der Status steht in der Effektkarte.
+
+| Regler | Wirkung |
+|---|---|
+| Show | Person · Mask (Fläche in *Mask / Line Color*) · Outline (nur Kontur, *Line Width*) |
+| Threshold / Softness | ab wann etwas zur Person zählt / wie weich der Rand ist |
+| Edge Shift | Rand enger (−) oder weiter (+) |
+| Smoothing | beruhigt flackernde Ränder, zieht bei schneller Bewegung nach |
+| Mask Rate (max) | begrenzt die Masken pro Sekunde und damit die GPU-Last |
+| On Failure | Originalbild oder nichts, wenn das Modell nichts liefert |
+
+Bild und Maske werden immer gemeinsam gezeigt. Die Person läuft deshalb mit der Geschwindigkeit des Modells: auf einer
+Intel Iris Plus ca. 17 Bilder/s mit mindestens 60 ms zusätzlicher Verzögerung. Alles andere läuft mit voller Bildrate.
+Dunkle Bilder werden nur für das Modell automatisch aufgehellt; mehr Licht auf der Person hilft trotzdem.
+
+## Folder Player (Video-Ordner als Quelle)
+
+Live-Eingang-Symbol der Media Library (oder Rechtsklick auf eine leere Grid-Zelle → *Insert live input*)
+→ **Folder Player…** → Ordner wählen. Alle Videos des Ordners **inkl. Unterordner** laufen in zufälliger
+Reihenfolge endlos (jeder Clip einmal, bevor sich etwas wiederholt; nie zweimal direkt hintereinander).
+
+- Neue Dateien werden alle 5 s erkannt (sobald sie sich nicht mehr ändern), gelöschte fallen heraus.
+- Der nächste Clip wird im Hintergrund vorgeladen – keine schwarzen Frames, kein Ruckeln beim Wechsel.
+- Inspector → *Folder player*: **Crossfade** 0–3 s, **Random start point** (lange Clips starten an
+  zufälliger Stelle), **Max duration** min–max (z. B. 20–60 s, pro Clip zufällig), **Skip**, **Pause**.
+- Ton ist immer stumm (wird gar nicht dekodiert).
+- Defekte Dateien werden übersprungen und im Log (`%APPDATA%\Lumina\lumina.log`) protokolliert.
+- Wie eine Kamera: ein Ordner wird **einmal** dekodiert, egal wie viele Grid-Zellen ihn nutzen; jede
+  Zelle hat ihre eigenen Effekte. Skip / Pause / Crossfade sind per MIDI/OSC steuerbar
+  (`media:<uid>:skip | paused | crossfade`).
+
+## Showbetrieb (stundenlang, unbeaufsichtigt)
+
+- **Flash Guard** (*Edit → Flash Guard*, Standard: an): begrenzt schnelle Helligkeitswechsel des
+  **gesamten Bildes** auf höchstens 3 Blitze pro Sekunde – egal, ob sie vom Strobe-Effekt, von
+  LFO-modulierter Deckkraft, Flicker-Effekten, schnellen Clip-Wechseln oder blinkenden Videos kommen.
+  Gemessen wird wie in WCAG 2.x (relative Luminanz, ≥ 10 % Änderung, ganzes Bild + vier Viertel).
+  Ist das Kontingent verbraucht, wird der nächste Wechsel weich gedämpft, bis wieder Platz ist.
+  Läuft komplett auf der GPU. *Edit → Flash Safety Limit…* setzt die Rate (der Guard erlaubt nie mehr als 3).
+  Solange der Guard eingreift, zeigt die Statusleiste „⚡ flash guard“.
+- **Kamera fällt aus** (abgesteckt, Treiberfehler, liefert keine Bilder mehr): Lumina verbindet sich
+  automatisch neu und versucht es alle 2 s weiter; bis dahin bleibt das letzte Bild stehen.
+  Die Kamera läuft in einem eigenen Thread – Öffnen, Schließen und Neuverbinden lassen das Bild nie ruckeln.
+- **Spaltenwechsel ohne Neustart**: Kamera und Ordner-Player laufen nach dem letzten Clip noch 20 s
+  weiter. Wer zwischen Spalten hin- und herschaltet, bekommt sie sofort wieder (kein Schwarzbild,
+  der Ordner-Player spielt einfach weiter).
+- **Audiogerät fällt aus** (Ausgang oder Analyse-Eingang): automatisch neu geöffnet. Wechselt Windows
+  das Standardgerät, zieht Lumina mit. Fehlt das gewählte Eingangsgerät, wird vorübergehend das
+  Standardgerät benutzt und später wieder zurückgeschaltet.
+- **Kein Bildschirm-Standby** (*Edit → Prevent Display Sleep*, Standard: an): kein Monitor-Standby,
+  kein Ruhezustand, kein Bildschirmschoner, solange Lumina läuft.
+- **Letzter Zustand nach Neustart** (*Edit → Restore Last State on Startup*, Standard: an): Die Show
+  wird laufend gesichert (`%APPDATA%\Lumina\last_state.lumina`, wenige Sekunden nach jeder Änderung,
+  mindestens alle 30 s). Nach einem Neustart, Absturz oder Stromausfall öffnet Lumina sie genau so,
+  wie sie war (gestartete Spalten, Crossfader, Mapping, Ordner-Player …), ohne Rückfrage-Dialog.
+  Ungesicherte Änderungen bleiben als „ungespeichert“ markiert; *Save* speichert ins Originalprojekt.
+  Mit `--no-restore` startet Lumina leer.
+- **Statusleiste**: fps, Renderzeit, RAM (rot bei < 85 % der Ziel-fps). Der Tooltip zeigt Details:
+  Speicherzuwachs seit Start, GPU-Objekte, Threads, Handles, Audio-Status, Autosave.
+- **Lasttest**: `.venv\Scripts\python.exe tools\soak_test.py --hours 4 --out soak_output` spielt
+  stundenlang eine wechselnde Show (Ordner-Player, Kamera, alle Effekte, Spaltenwechsel, Mapping, NDI,
+  Aufnahmen) und schreibt `soak.csv` + `report.txt` (Leck-Steigungen, fps, Ruckler > 150 ms mit
+  auslösender Aktion und Call-Stack, Ergebnis PASS/FAIL).
+- Effekt-Shader werden nach dem Start im Hintergrund vorkompiliert (ein Effekt pro Frame, nur wenn
+  Zeit übrig ist) – ein Effekt live hinzuzufügen ruckelt nicht.
+
 ## Projektstruktur
 
 ```
@@ -92,7 +168,7 @@ lumina/
   layers/               Layer-Modell (Clips pro Spalte, Transitions), LayerStack (Deck)
   clips/                Clip-Modell, Transform
   mixing/               A/B-Crossfader
-  inputs/               Live-Eingänge: Kameras, GoPro (WLAN), gemeinsamer LiveHub (ein Gerät = eine Capture)
+  inputs/               Live-Eingänge: Kameras, GoPro (WLAN), Folder Player, gemeinsamer LiveHub (ein Gerät = eine Capture)
   ndi/                  NDI-Runtime-Bindung (ctypes), Receiver + Discovery, Sender/Outputs
   sync/                 BPM-Clock, Tap Tempo
   audio/                Audio-Analyse (FFT-Bänder, Onset)

@@ -72,7 +72,7 @@ def session_to_dict(session: Session, project_path: Path | None = None) -> dict:
         "audio_analysis": session.audio_settings.to_dict(),
         "control": session.control.to_dict(),
         "recording": session.recording.to_dict(),
-        "safety": {"strobe_limit_hz": session.strobe_limit_hz},
+        "safety": {"strobe_limit_hz": session.strobe_limit_hz, "flash_guard": session.flash_guard},
         "master_effects": session.master_fx.to_list(),
         "mapping": session.mapping.to_dict(),
         "output": session.output.to_dict(),
@@ -150,6 +150,7 @@ def load_project(session: Session, path: str | Path, restore_output: bool = True
         session.control.load_dict(data.get("control"))
         session.recording.load_dict(data.get("recording"))
         session.strobe_limit_hz = float(data.get("safety", {}).get("strobe_limit_hz", 3.0))
+        session.flash_guard = bool(data.get("safety", {}).get("flash_guard", True))
         session.master_fx.load_list(data.get("master_effects"))
         session.mapping.load_dict(data.get("mapping", {}))
         if restore_output:

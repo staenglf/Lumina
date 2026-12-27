@@ -83,6 +83,12 @@ def run_selftest(app, services, media_dir: str | None) -> int:
                 src = services.playback.source_for(layer.uid)
                 check(src is not None and getattr(src, "error", None) is None,
                       f"layer '{layer.name}' playing without decoder errors")
+        if folder and any(i.is_video for i in good):
+            _check_folder_player(app, services, str(folder), check)
+        _check_matting(check, info)
+        guard = services.engine.flash_guards["composition"]
+        check(session.flash_guard and guard._frame > 10,
+              f"flash guard running ({guard._frame} frames checked, max {session.strobe_limit_hz:g} flashes/s)")
         check(services.engine.fps > 5, f"engine running at {services.engine.fps:.1f} fps")
         _check_io(check, info)
     except Exception:  # noqa: BLE001
@@ -92,6 +98,57 @@ def run_selftest(app, services, media_dir: str | None) -> int:
     report = "\n".join(lines)
     (user_data_dir() / "selftest.txt").write_text(report, encoding="utf-8")
     return 0 if ok else 1
+
+
+def _check_folder_player(app, services, folder: str, check) -> None:
+    """Folder player on the media folder: random clips with cross-fades, shared by two layers."""
+    from lumina.clips.clip import Clip
+    from lumina.inputs.live import HUB
+    session = services.session
+    item = session.media.add_live("folder", folder, "Selftest folder")
+    session.media.set_options(item.uid, crossfade=0.3, max_enabled=True, max_min=1.0, max_max=1.0)
+    layers = [session.layers.add_layer(name=f"Folder {n}") for n in (1, 2)]
+    for layer in layers:
+        layer.set_clip(0, Clip(item.uid))
+        layer.trigger(0, transition=False)
+    end = time.time() + 4.0
+    while time.time() < end:
+        app.processEvents()
+        time.sleep(0.005)
+    key = f"folder:{folder}"
+    cap = HUB.capture(key)
+    check(cap is not None and HUB.running().get(key) == 2 and cap.latest() is not None
+          and cap.clips_played >= 2,
+          f"folder player: {cap.clips_played if cap else 0} clips played, decoded once for 2 layers"
+          + (f" ({cap.status_text()})" if cap else ""))
+    for layer in layers:
+        session.layers.remove(layer.uid)
+    app.processEvents()
+
+
+def _check_matting(check, info) -> None:
+    """Person Cutout: runtime bundled? With the (separate) model file: one real run on the GPU."""
+    try:
+        import onnxruntime as ort
+        check("DmlExecutionProvider" in ort.get_available_providers(), f"onnxruntime {ort.__version__} with DirectML")
+    except ImportError as exc:
+        check(False, f"onnxruntime missing: {exc}")
+        return
+    import numpy as np
+
+    from lumina.ai.matting import INPUT_SIZES, RvmBackend, find_model, frame_to_rgb, model_folder
+    from lumina.playback.frames import FrameData
+    if find_model() is None:
+        info(f"person matting model not installed ({model_folder()})")
+        return
+    w, h = INPUT_SIZES[0]
+    backend, state = RvmBackend(), None
+    rgb = frame_to_rgb(FrameData.from_rgba(np.full((h, w, 4), 90, np.uint8)), (w, h))
+    for _ in range(3):
+        t0 = time.perf_counter()
+        mask, state = backend.run(rgb, state)
+        ms = 1000 * (time.perf_counter() - t0)
+    check(mask.shape == (h, w) and mask.mean() < 60, f"person matting on {backend.device}, {ms:.0f} ms per picture")
 
 
 def _check_recording(app, services, check, info) -> None:

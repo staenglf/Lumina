@@ -117,10 +117,11 @@ vec4 effect(sampler2D t, vec2 uv) {
     for (int i = -8; i <= 8; i++) {
         float x = float(i);
         float w = exp(-x * x / 24.0);
-        acc += texture(t, uv + dir * x) * w;
+        vec4 s = texture(t, uv + dir * x);
+        acc += vec4(s.rgb * s.a, s.a) * w;      // premultiplied: transparent pixels add no colour (dark fringes)
         wsum += w;
     }
-    return acc / wsum;
+    return acc.a > 1e-5 ? vec4(acc.rgb / acc.a, acc.a / wsum) : vec4(0.0);
 }"""),
     EffectDefinition(
         "sharpen", "Sharpen", BLUR,
@@ -176,21 +177,27 @@ vec4 effect(sampler2D t, vec2 uv) {
                 FloatParam("width", "Width", 1.0, 0.5, 12.0, 0.1, "px"),
                 BoolParam("overlay", "Draw on Image", False)),
         glsl="""
+// transparent neighbours count as "same as here": their hidden colour must not draw edges
+float edge_luma(sampler2D t, vec2 uv, float here) {
+    vec4 n = texture(t, uv);
+    return mix(here, luma(n.rgb), n.a);
+}
 vec4 effect(sampler2D t, vec2 uv) {
     vec2 o = u_texel * p_width;
-    float tl = luma(texture(t, uv + vec2(-o.x, -o.y)).rgb);
-    float tc = luma(texture(t, uv + vec2(0.0, -o.y)).rgb);
-    float tr = luma(texture(t, uv + vec2(o.x, -o.y)).rgb);
-    float ml = luma(texture(t, uv + vec2(-o.x, 0.0)).rgb);
-    float mr = luma(texture(t, uv + vec2(o.x, 0.0)).rgb);
-    float bl = luma(texture(t, uv + vec2(-o.x, o.y)).rgb);
-    float bc = luma(texture(t, uv + vec2(0.0, o.y)).rgb);
-    float br = luma(texture(t, uv + vec2(o.x, o.y)).rgb);
+    vec4 c = texture(t, uv);
+    float lc = luma(c.rgb);
+    float tl = edge_luma(t, uv + vec2(-o.x, -o.y), lc);
+    float tc = edge_luma(t, uv + vec2(0.0, -o.y), lc);
+    float tr = edge_luma(t, uv + vec2(o.x, -o.y), lc);
+    float ml = edge_luma(t, uv + vec2(-o.x, 0.0), lc);
+    float mr = edge_luma(t, uv + vec2(o.x, 0.0), lc);
+    float bl = edge_luma(t, uv + vec2(-o.x, o.y), lc);
+    float bc = edge_luma(t, uv + vec2(0.0, o.y), lc);
+    float br = edge_luma(t, uv + vec2(o.x, o.y), lc);
     float gx = -tl - 2.0 * ml - bl + tr + 2.0 * mr + br;
     float gy = -tl - 2.0 * tc - tr + bl + 2.0 * bc + br;
     float e = clamp(length(vec2(gx, gy)) * p_strength, 0.0, 1.0);
     if (p_invert != 0) e = 1.0 - e;
-    vec4 c = texture(t, uv);
     if (p_overlay != 0) {
         c.rgb = mix(c.rgb, mix(p_edge_color, c.rgb, p_mix), e);
         return c;
@@ -225,9 +232,7 @@ vec4 effect(sampler2D t, vec2 uv) {
         off = vec2(cos(a), sin(a)) * p_amount * u_texel;
     }
     vec4 c = texture(t, uv);
-    c.r = texture(t, uv + off).r;
-    c.b = texture(t, uv - off).b;
-    return c;
+    return merge_rgb(texture(t, uv + off), c, texture(t, uv - off), c.a);
 }"""),
     EffectDefinition(
         "vignette", "Vignette", FX,

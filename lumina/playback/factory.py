@@ -47,7 +47,13 @@ def _live_factory(item: MediaItem, **_) -> MediaSource:
         import lumina.ndi.receiver  # noqa: F401
     elif item.kind == "gopro":
         import lumina.inputs.gopro  # noqa: F401
-    return LiveSourceView(HUB, item.kind, item.device)
+    elif item.kind == "folder":
+        import lumina.inputs.folder  # noqa: F401
+    view = LiveSourceView(HUB, item.kind, item.device)
+    configure = getattr(view.capture, "configure", None)
+    if configure is not None:
+        configure(item.options)
+    return view
 
 
 register_source_kind(VIDEO, _video_factory)
@@ -55,3 +61,4 @@ register_source_kind(IMAGE, _image_factory)
 register_source_kind("camera", _live_factory)
 register_source_kind("ndi", _live_factory)
 register_source_kind("gopro", _live_factory)
+register_source_kind("folder", _live_factory)
